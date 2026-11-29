@@ -187,7 +187,7 @@ export function buildArgs(v, vars, { features = {}, jvmExtra = [], gameExtra = [
   return [...jvmExtra, ...jvm.map(sub), v.mainClass, ...game.map(sub), ...gameExtra];
 }
 
-export async function launch({ root, versionId, gameDir, account, memory = 4096, minMemory, jvmArgs = [], javaPath, server, width, height, fullscreen, agent, signal, onProgress, onLog }) {
+export async function launch({ root, versionId, gameDir, account, memory = 4096, minMemory, systemProxy = true, jvmArgs = [], javaPath, server, width, height, fullscreen, agent, signal, onProgress, onLog }) {
   const { v, java, classpath, natives } = await install(root, versionId, { signal, onProgress, javaPath });
   const nativesDir = path.join(gameDir, '..', 'natives');
   await fs.mkdir(gameDir, { recursive: true });
@@ -223,8 +223,10 @@ export async function launch({ root, versionId, gameDir, account, memory = 4096,
   };
   const args = buildArgs(v, vars, {
     features: { has_custom_resolution: !!(width && height), is_quick_play_multiplayer: quickPlay },
-    // useSystemProxies: Java сама по себе игнорирует прокси Windows, и у игроков с VPN/прокси не работают вход и скины
-    jvmExtra: [`-Xmx${memory}M`, ...(minMemory ? [`-Xms${Math.min(minMemory, memory)}M`] : []), '-Djava.net.useSystemProxies=true', ...(agent ? [`-javaagent:${agent.jar}=${agent.target}`, ...(agent.prefetched ? [`-Dauthlibinjector.yggdrasil.prefetched=${agent.prefetched}`] : [])] : []), ...jvmArgs],
+    // useSystemProxies: Java сама по себе игнорирует прокси Windows, и у игроков с VPN/прокси не работают вход и скины.
+    // Но Java отправляет через прокси Windows и запросы к 127.0.0.1, не глядя на исключения, — и прокси отвечает 503.
+    // Поэтому со своим скином (локальный сервер) прокси выключаем: офлайн-игре он не нужен.
+    jvmExtra: [`-Xmx${memory}M`, ...(minMemory ? [`-Xms${Math.min(minMemory, memory)}M`] : []), ...(systemProxy ? ['-Djava.net.useSystemProxies=true'] : []), ...(agent ? [`-javaagent:${agent.jar}=${agent.target}`, ...(agent.prefetched ? [`-Dauthlibinjector.yggdrasil.prefetched=${agent.prefetched}`] : [])] : []), ...jvmArgs],
     gameExtra: [...(server && !quickPlay ? ['--server', server.host, '--port', String(server.port)] : []), ...(fullscreen ? ['--fullscreen'] : [])],
   });
   const child = spawn(java, args, { cwd: gameDir });

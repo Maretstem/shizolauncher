@@ -433,7 +433,8 @@ const handlers = {
         javaPath: inst.javaPath || cfg.javaPath,
         server: server ? parseAddress(String(server)) : id === PACK_ID && cfg.autoJoin && cfg.serverAddress ? parseAddress(cfg.serverAddress) : null,
         // authlib-injector направляет игру на нужный сервер авторизации: Ely.by или свой
-        agent: skinServer ? { jar: await ensureAuthlibInjector(ROOT), target: skinServer.url } : await authAgent(ROOT, account),
+        systemProxy: !skinServer,
+        agent: skinServer ? { jar: await ensureAuthlibInjector(ROOT), target: skinServer.url, prefetched: skinServer.prefetched } : await authAgent(ROOT, account),
         onLog: log,
       }).catch((e) => {
         skinServer?.close();

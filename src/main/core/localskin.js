@@ -72,11 +72,12 @@ export async function startSkinServer(root, profile, skin) {
     const signature = createSign('RSA-SHA1').update(value).sign(privateKey, 'base64');
     return { name: 'textures', value, signature };
   };
+  const meta = { meta: { serverName: 'ShizoLauncher (свой скин)', implementationName: 'shizolauncher', implementationVersion: '1' }, skinDomains: ['127.0.0.1', 'localhost'], signaturePublickey: publicKey };
   const json = (res, code, body) => res.writeHead(code, { 'Content-Type': 'application/json' }).end(body === undefined ? '' : JSON.stringify(body));
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, base);
     const p = url.pathname;
-    if (p === '/') return json(res, 200, { meta: { serverName: 'ShizoLauncher (свой скин)', implementationName: 'shizolauncher', implementationVersion: '1' }, skinDomains: ['127.0.0.1', 'localhost'], signaturePublickey: publicKey });
+    if (p === '/') return json(res, 200, meta);
     if (p === `/textures/${hash}`) return res.writeHead(200, { 'Content-Type': 'image/png' }).end(skin.data);
     const m = p.match(/^\/sessionserver\/session\/minecraft\/profile\/([0-9a-f-]{32,36})$/i);
     if (m) return m[1].replace(/-/g, '') === profile.uuid ? json(res, 200, { id: profile.uuid, name: profile.name, properties: [texturesProp()] }) : json(res, 204);
@@ -86,5 +87,6 @@ export async function startSkinServer(root, profile, skin) {
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}/`;
-  return { url: base, close: () => server.close() };
+  // prefetched — сведения о сервере для authlib-injector заранее, чтобы ему не пришлось их запрашивать
+  return { url: base, prefetched: Buffer.from(JSON.stringify(meta)).toString('base64'), close: () => server.close() };
 }
