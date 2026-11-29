@@ -5,7 +5,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const [outDir, stepsFile] = process.argv.slice(2);
-const steps = stepsFile ? JSON.parse(await fs.readFile(stepsFile, 'utf8')) : [];
+// Ошибка в файле шагов — сообщение в консоль и выход, без окна ошибки Electron на экране
+let steps = [];
+try {
+  steps = stepsFile ? JSON.parse(await fs.readFile(stepsFile, 'utf8')) : [];
+} catch (e) {
+  console.error(`[shot] файл шагов не читается: ${e.message}`);
+  process.exit(1);
+}
 app.on('browser-window-created', (_e, win) => {
   win.webContents.on('did-finish-load', async function shoot() {
     if (win.webContents.getURL().includes('splash.html')) return; // окно загрузки не снимаем

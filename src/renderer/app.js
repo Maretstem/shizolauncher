@@ -10,6 +10,7 @@ let sub = 'overview'; // overview | mods | resourcepacks | shaderpacks | console
 let pack = null; // статус сборки сервера
 let srv = null; // ответ пинга
 const progress = {}; // id задачи -> прогресс
+const speeds = {}; // id задачи -> замер скорости загрузки
 const logs = {}; // id экземпляра -> строки
 const stopping = new Set(); // игры, которые остановил сам игрок
 const browse = { type: 'mod', query: '', sort: 'relevance', category: '' };
@@ -126,9 +127,9 @@ async function act(fn) {
 }
 
 function toast(text, bad) {
-  const el = h(`div.toast${bad ? '.bad' : ''}`, {}, text);
+  const el = h(`div.toast${bad ? '.bad' : ''}`, { role: bad ? 'alert' : 'status' }, h('span.toast-ic', {}, bad ? '!' : '✓'), h('span', {}, text));
   $('#toast').append(el);
-  setTimeout(() => el.remove(), bad ? 7000 : 3500);
+  setTimeout(() => (el.classList.add('out'), setTimeout(() => el.remove(), 250)), bad ? 7000 : 3500);
 }
 
 const compact = new Intl.NumberFormat('ru', { notation: 'compact' });
@@ -225,8 +226,45 @@ async function loadRemote() {
   }
 }
 
+// Лицо со скина (8×8 и второй слой — шапка), нарисованное на холсте; кэш на сессию
+const faces = new Map(); // id аккаунта -> data:-URL | null | Promise
+function drawFace(src) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = c.height = 64;
+      const g = c.getContext('2d');
+      g.imageSmoothingEnabled = false;
+      g.drawImage(img, 8, 8, 8, 8, 0, 0, 64, 64);
+      g.drawImage(img, 40, 8, 8, 8, 0, 0, 64, 64);
+      resolve(c.toDataURL());
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+function faceOf(acc) {
+  const hit = faces.get(acc.id);
+  if (typeof hit === 'string' || hit === null) return hit;
+  if (!hit) {
+    faces.set(acc.id, call('skin', acc.id).then((s) => (s?.data ? drawFace(s.data) : null), () => null).then((url) => {
+      faces.set(acc.id, url);
+      if (url) for (const el of document.querySelectorAll(`.avatar[data-acc="${CSS.escape(acc.id)}"]`)) el.append(h('img.head', { src: url, alt: '' }));
+      return url;
+    }));
+  }
+  return undefined;
+}
+
 function avatar(acc) {
-  const el = h('div.avatar', {}, acc ? acc.name[0].toUpperCase() : '?');
+  if (acc) {
+    const el = h('div.avatar', { 'data-acc': acc.id }, acc.name[0].toUpperCase());
+    const url = faceOf(acc);
+    if (url) el.append(h('img.head', { src: url, alt: '' }));
+    return el;
+  }
+  const el = h('div.avatar', {}, '?');
   if (acc?.type === 'ely') {
     const face = h('div.face');
     face.style.backgroundImage = `url("https://skinsystem.ely.by/skins/${encodeURIComponent(acc.name)}.png")`;
@@ -346,7 +384,7 @@ async function updatePackNow() {
 }
 
 function renderTop() {
-  const tabs = [['home', 'Главная'], ['mods', 'Моды'], ['packs', 'Модпаки'], ['dev', 'Разработка']];
+  const tabs = [['home', 'Главная'], ['mods', 'Добавить'], ['packs', 'Модпаки'], ['dev', 'Разработка']];
   $('#tabs').replaceChildren(...tabs.map(([id, label]) => h(`button.pill${tab === id ? '.on' : ''}`, { onclick: () => go(id) }, label, id === 'dev' && unreadDev() > 0 && h('span.badge', { title: `Новых постов: ${unreadDev()}` }, unreadDev() > 9 ? '9+' : String(unreadDev())))));
   const acc = account();
   const pick = (id) => act(async () => (await call('setSettings', { selected: id }), (menuOpen = false), await refresh()));
@@ -438,6 +476,7 @@ function ownSkinDialog(acc) {
   const done = async (fn) => {
     if (!(await act(fn))) return;
     skinViews.delete(acc.id);
+    faces.delete(acc.id);
     dlg.close();
     toast('Скин сохранён — он появится в игре при следующем запуске');
   };
@@ -511,14 +550,20 @@ function playButton(i) {
   return h('button.play', { disabled: blocked, onclick: () => play(i.id) }, icon('play', 22), label);
 }
 
-async function play(id, force) {
+// server — адрес из списка серверов сборки: игра сразу зайдёт туда
+async function play(id, force, server) {
   if (!account()) {
     toast('Сначала добавь аккаунт');
     return go('accounts');
   }
+  if (S.config.warnLowMemory !== false && !force) {
+    const m = await call('memInfo').catch(() => null);
+    const need = cur()?.memory || S.config.memory;
+    if (m && need > m.free + 1024) toast(`Свободно ${m.free} МБ памяти, а игре выделено ${need} МБ — закрой браузер и другие программы, иначе игра может тормозить или вылететь`, true);
+  }
   S.busy.push(id);
   render();
-  const r = await act(() => call('play', id, force));
+  const r = await act(() => call('play', id, force, server));
   await refresh();
   loadRemote();
   if (r?.problems) modProblems(id, r.problems, true);
@@ -543,9 +588,10 @@ function modProblems(id, problems, canPlay) {
       if (canPlay) play(id);
     }
   }).finally(() => btn.isConnected && (btn.disabled = false));
-  dialog(problems.length ? `Проверка модов: найдено проблем — ${problems.length}` : 'Проверка модов: всё в порядке',
+  const never = canPlay && h('input', { type: 'checkbox' });
+  dialog(canPlay ? 'Есть вероятность, что сборка не запустится' : problems.length ? `Проверка модов: найдено проблем — ${problems.length}` : 'Проверка модов: всё в порядке',
     h('div.stack', {},
-      h('p.muted', {}, 'Это то, из-за чего игра обычно вылетает при запуске. Большинство проблем лаунчер исправит сам — кнопкой «Исправить».'),
+      h('p.muted', {}, canPlay ? 'Проверка нашла то, что часто мешает игре запуститься. Можно исправить сейчас или попробовать запустить как есть.' : 'Это то, из-за чего игра обычно вылетает при запуске. Большинство проблем лаунчер исправит сам — кнопкой «Исправить».'),
       h('div.rows.scroll', {}, problems.map((p, n) => h('div.row', {},
         h('span.n', {}, String(n + 1).padStart(2, '0')),
         h('div.body', {}, h('b.wrap', {}, p.text), h('span.wrap', {}, p.fix)),
@@ -553,7 +599,8 @@ function modProblems(id, problems, canPlay) {
       ))),
     ),
     [
-      canPlay && h('button.btn', { onclick: () => (dlg.close(), play(id, true)) }, 'Всё равно играть'),
+      never && h('label.check.never', {}, never, 'Больше не показывать это окно'),
+      canPlay && h('button.btn', { onclick: () => act(async () => { if (never.checked) await call('setSettings', { modWarn: false }), (S.config.modWarn = false); dlg.close(); play(id, true); }) }, 'Всё равно играть'),
       h('button.btn', { onclick: () => (dlg.close(), select(id).then(() => ((sub = 'mods'), render()))) }, 'Открыть моды'),
       fixable.length > 0 && h('button.btn.primary', { onclick: (e) => fix(fixable, e.currentTarget) }, icon('wand', 16), `Исправить всё (${fixable.length})`),
     ]);
@@ -572,8 +619,18 @@ function paintProgress() {
   const ratio = p.totalBytes ? p.bytes / p.totalBytes : p.totalFiles ? p.files / p.totalFiles : 0;
   bar.classList.remove('wait');
   bar.firstChild.style.width = `${(ratio * 100).toFixed(1)}%`;
-  const size = p.totalBytes ? ` · ${mb(p.bytes)} из ${mb(p.totalBytes)}` : '';
-  box.querySelector('span').textContent = `${p.label ?? 'Загрузка'} · файлов ${p.files} из ${p.totalFiles}${size}`;
+  // Скорость и сколько осталось — по последним замерам
+  const sp = (speeds[box.dataset.id] ??= { at: Date.now(), bytes: p.bytes ?? 0, rate: 0 });
+  const dt = (Date.now() - sp.at) / 1000;
+  if (dt > 0.8 && p.bytes != null) (sp.rate = sp.rate ? sp.rate * 0.6 + ((p.bytes - sp.bytes) / dt) * 0.4 : (p.bytes - sp.bytes) / dt), (sp.at = Date.now()), (sp.bytes = p.bytes);
+  const left = p.totalBytes && sp.rate > 1024 ? Math.max(0, (p.totalBytes - p.bytes) / sp.rate) : null;
+  const parts = [
+    `${Math.floor(ratio * 100)}%`,
+    p.totalBytes ? `${mb(p.bytes)} из ${mb(p.totalBytes)}` : p.totalFiles > 1 && `файлов ${p.files} из ${p.totalFiles}`,
+    sp.rate > 1024 && `${mb(sp.rate)}/с`,
+    left != null && (left < 60 ? `осталось ${Math.ceil(left)} с` : `осталось ${Math.ceil(left / 60)} мин`),
+  ].filter(Boolean);
+  box.querySelector('span').replaceChildren(h('b', {}, p.label ?? 'Загрузка'), ` · ${parts.join(' · ')}`);
 }
 
 function subtitle(i) {
@@ -674,13 +731,15 @@ function viewHome() {
   const i = cur();
   const busy = S.busy.includes(i.id);
   const mc = i.mc ?? pack?.minecraft;
-  const subs = [['overview', 'Обзор'], ...(i.virtual ? [] : [...Object.entries(KIND), ['shots', 'Скриншоты']]), ['console', 'Консоль'], ...(i.virtual ? [] : [['options', 'Параметры']])];
+  const subs = [['overview', 'Обзор'], ...(i.virtual ? [] : [...Object.entries(KIND), ['worlds', 'Миры'], ['servers', 'Серверы'], ['shots', 'Скриншоты']]), ['console', 'Консоль'], ...(i.virtual ? [] : [['options', 'Параметры']])];
   if (!subs.some(([id]) => id === sub)) sub = 'overview';
 
   fill(view,
     h('div.chips', {},
       S.config.uiMode === 'classic' && h('button.chip', { onclick: () => ((classicOpen = false), render()) }, '← Все сборки'),
       h('span.chip.hot', {}, i.isPack ? 'Сервер' : 'Экземпляр'),
+      h('span.chip.ver-chip', { title: 'Версия лаунчера' }, `ShizoLauncher v${S.version}`),
+      i.isPack && (i.pack?.version || pack?.latest) && h('span.chip', {}, `Сборка ${i.pack?.version ?? pack.latest}`),
       mc && h('span.chip', {}, `Minecraft ${mc}`),
       (i.loader ?? pack?.loader) && h('span.chip', {}, loaderLabel({ loader: i.loader ?? pack.loader })),
     ),
@@ -705,6 +764,8 @@ function viewHome() {
   if (sub === 'overview') panelOverview(i);
   else if (sub === 'console') panelConsole(i);
   else if (sub === 'shots') panelShots(i);
+  else if (sub === 'worlds') panelWorlds(i);
+  else if (sub === 'servers') panelServers(i);
   else if (sub === 'options') panelOptions(i);
   else panelContent(i, sub);
 }
@@ -747,6 +808,57 @@ function panelConsole(i) {
       ),
     ),
   );
+}
+
+// ---------- миры сборки (saves/*/level.dat) ----------
+async function panelWorlds(i) {
+  const section = h('section.panel.glass', {}, h('div.panel-head', {}, h('h3', {}, 'Миры'), h('button.btn', { onclick: () => act(() => call('openFolder', i.id)) }, icon('folder', 16), 'Папка игры')));
+  view.append(section);
+  const list = (await act(() => call('listWorlds', i.id))) ?? [];
+  if (!section.isConnected) return;
+  const ago = (t) => new Date(t).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  section.append(list.length
+    ? h('div.worlds', {}, list.map((w) => h('div.world.glass', {},
+        w.icon ? h('img.world-ic', { src: `shizo://world/${i.id}/${encodeURIComponent(w.folder)}?t=${w.lastPlayed}`, alt: '' }) : h('div.world-ic.tile', {}, w.name[0]?.toUpperCase() ?? '?'),
+        h('div.body', {},
+          h('b', {}, w.name),
+          h('span', {}, [w.mode, w.cheats && 'читы', w.version].filter(Boolean).join(' · ')),
+          h('small.muted', {}, `${ago(w.lastPlayed)} · ${mb(w.size)}`),
+        ),
+        h('div.inline', {},
+          h('button.ghost-btn', { title: 'Открыть папку мира', onclick: () => act(() => call('openWorld', i.id, w.folder)) }, icon('folder')),
+          h('button.ghost-btn', { title: 'Удалить в корзину', onclick: () => confirmDialog(`Удалить мир «${w.name}»?`, 'Мир уйдёт в корзину Windows — оттуда его можно вернуть.', 'В корзину', async () => { await call('removeWorld', i.id, w.folder); toast('Мир в корзине'); render(); }) }, icon('trash')),
+        ))))
+    : h('div.empty', {}, 'Миров пока нет. Создай мир в игре или перенеси из другого лаунчера (Параметры → «Перенести»).'));
+}
+
+// ---------- сохранённые серверы сборки (servers.dat) ----------
+async function panelServers(i) {
+  const name = h('input', { type: 'text', placeholder: 'Название', maxLength: 60 });
+  const ip = h('input', { type: 'text', placeholder: 'Адрес, например play.example.com' });
+  const section = h('section.panel.glass', {},
+    h('div.panel-head', {}, h('h3', {}, 'Серверы'), h('span.muted', {}, 'Тот же список, что в игре → «Сетевая игра»')),
+    h('form.add-server', { onsubmit: (e) => (e.preventDefault(), act(async () => { await call('addServer', i.id, name.value, ip.value); toast('Сервер добавлен'); render(); })) }, name, ip, h('button.btn.primary', { type: 'submit' }, icon('plus', 16), 'Добавить')),
+  );
+  view.append(section);
+  const list = (await act(() => call('listServers', i.id))) ?? [];
+  if (!section.isConnected) return;
+  if (!list.length) return section.append(h('div.empty', {}, 'Серверов пока нет — добавь адрес выше.'));
+  const rows = h('div.rows');
+  section.append(rows);
+  for (const sv of list) {
+    const status = h('span', {}, 'Проверяю…');
+    rows.append(h('div.row', {},
+      sv.icon ? h('img.pic', { src: sv.icon, alt: '' }) : h('div.tile.pic-tile', {}, sv.name[0]?.toUpperCase() ?? '?'),
+      h('div.body', {}, h('b', {}, sv.name), h('span', {}, sv.ip), status),
+      h('button.btn.primary', { title: 'Запустить сборку и сразу зайти на этот сервер', onclick: () => play(i.id, false, sv.ip) }, icon('play', 16), 'Играть'),
+      h('button.ghost-btn', { title: 'Убрать из списка', onclick: () => act(async () => { await call('removeServer', i.id, sv.ip); render(); }) }, icon('trash')),
+    ));
+    call('pingServer', sv.ip).then(
+      (r) => (status.className = 'ok-text', (status.textContent = `В сети · ${r.online} из ${r.max} · пинг ${r.latency} мс`)),
+      () => (status.className = 'bad-text', (status.textContent = 'Не отвечает')),
+    );
+  }
 }
 
 // ---------- галерея скриншотов ----------
@@ -862,7 +974,7 @@ async function panelContent(i, kind) {
     finder.scrollIntoView({ behavior: 'smooth' });
   };
   // Для своих экземпляров моды опознаются на Modrinth — так видно, что можно обновить. Сборку сервера обновляют админы.
-  const smart = kind === 'mods' && !i.isPack;
+  const smart = kind === 'mods'; // иконки и версии — и для сборки сервера; обновлять её моды по-прежнему нельзя
   const loading = smart && h('div.empty', {}, 'Сверяю моды с Modrinth…');
   if (loading) section.append(loading);
   const files = (smart ? await call('contentInfo', i.id).catch(() => null) : null) ?? (await act(() => call('listContent', i.id, kind))) ?? [];
@@ -874,7 +986,7 @@ async function panelContent(i, kind) {
     const n = await call('updateContent', i.id, only);
     toast(n ? `Обновлено модов: ${n}` : 'Обновлять нечего');
   }).then(again);
-  const stale = files.filter((f) => f.update);
+  const stale = i.isPack ? [] : files.filter((f) => f.update);
   if (stale.length) section.querySelector('.panel-head').append(h('button.btn.primary', { onclick: (e) => upgrade(null, e.currentTarget) }, icon('refresh', 16), `Обновить все (${stale.length})`));
   if (i.isPack && kind === 'mods') section.append(h('p.muted', {}, 'Ненужный мод можно выключить переключателем — при обновлениях сборки он останется выключенным. Не выключай моды, без которых сервер не пустит: обычно это библиотеки и моды с новыми блоками и предметами.'));
   // Фильтр по установленным — при сотне модов иначе не найти нужный
@@ -885,15 +997,53 @@ async function panelContent(i, kind) {
   section.append(
     files.length
       ? h('div.rows', {}, files.map((f, n) =>
-          h('div.row', { 'data-name': f.file.toLowerCase() },
-            h('span.n', {}, String(n + 1).padStart(2, '0')),
-            h('div.body', {}, h('b', {}, f.file.replace(/\.disabled$/, '')), h('span', {}, [mb(f.size), f.version && `версия ${f.version}`, f.update && `доступна ${f.update.version}`].filter(Boolean).join(' · '))),
-            f.update && h('button.btn', { onclick: (e) => upgrade([f.file], e.currentTarget) }, 'Обновить'),
-            h('button.switch', { role: 'switch', 'aria-checked': String(f.enabled), 'aria-label': `Включить ${f.file}`, onclick: () => act(() => call('toggleContent', i.id, kind, f.file)).then(again) }),
-            h('button.ghost-btn', { title: 'Удалить', 'aria-label': `Удалить ${f.file}`, onclick: () => act(() => call('removeContent', i.id, kind, f.file)).then(again) }, icon('trash')),
-          )))
+          contentRow(i, kind, f, n, upgrade)))
       : h('div.empty', {}, 'Пока пусто. Нажми «Найти» выше или положи файлы в папку игры.'),
   );
+}
+
+// Строка установленного мода: переключатель и удаление меняют только её — фильтр и прокрутка остаются
+function contentRow(i, kind, f, n, upgrade) {
+  const name = (f.title ?? f.file.replace(/\.disabled$/, '').replace(/\.jar$/, ''));
+  const row = h(`div.row${f.enabled ? '' : '.off'}`, { 'data-name': `${f.file} ${f.title ?? ''}`.toLowerCase() },
+    h('span.n', {}, String(n + 1).padStart(2, '0')),
+    f.icon ? h('img.pic', { src: f.icon, alt: '', loading: 'lazy', onerror: (e) => e.target.replaceWith(h('div.tile.pic-tile', {}, name[0]?.toUpperCase() ?? '?')) }) : h('div.tile.pic-tile', {}, name[0]?.toUpperCase() ?? '?'),
+    h('div.body', {}, h('b', {}, name), h('span', {}, [f.title && f.file.replace(/\.disabled$/, ''), mb(f.size), f.version && `версия ${f.version}`, !i.isPack && f.update && `доступна ${f.update.version}`].filter(Boolean).join(' · '))),
+    !i.isPack && f.update && h('button.btn', { onclick: (e) => upgrade([f.file], e.currentTarget) }, 'Обновить'),
+    !i.isPack && f.projectId && h('button.ghost-btn', { title: 'Другая версия (откат)', 'aria-label': `Версии ${name}`, onclick: () => versionsDialog(i, kind, f, name) }, icon('sort')),
+    h('button.switch', { role: 'switch', 'aria-checked': String(f.enabled), 'aria-label': `Включить ${f.file}`, onclick: (e) => act(async () => {
+      await call('toggleContent', i.id, kind, f.file);
+      f.enabled = !f.enabled;
+      f.file = f.enabled ? f.file.replace(/\.disabled$/, '') : `${f.file}.disabled`;
+      e.target.setAttribute('aria-checked', String(f.enabled));
+      row.classList.toggle('off', !f.enabled);
+    }) }),
+    h('button.ghost-btn', { title: 'Удалить', 'aria-label': `Удалить ${f.file}`, onclick: () => act(async () => { await call('removeContent', i.id, kind, f.file); row.remove(); toast(`«${name}» удалён`); }) }, icon('trash')),
+  );
+  return row;
+}
+
+// Откат или переход на другую версию мода с Modrinth
+async function versionsDialog(i, kind, f, name) {
+  dialog(`Версии «${name}»`, h('p.muted', {}, 'Загружаю список версий…'), [closeBtn()]);
+  const list = (await act(() => call('modVersions', i.id, f.projectId, 'mod'))) ?? [];
+  if (!dlg.open) return;
+  dlg.classList.add('wide');
+  dialog(`Версии «${name}»`,
+    h('div.stack', {},
+      h('p.muted', {}, `Только версии под Minecraft ${i.mc} · ${loaderLabel(i)}. Старая версия заменит текущую — настройки мода останутся.`),
+      list.length ? h('div.rows.scroll', {}, list.map((v) => h('div.row', {},
+        h('div.body', {}, h('b', {}, v.number), h('span', {}, [new Date(v.date).toLocaleDateString('ru'), v.type !== 'release' && (v.type === 'beta' ? 'бета' : 'альфа'), v.file].filter(Boolean).join(' · '))),
+        v.id === f.versionId ? h('span.chip.hot', {}, 'Сейчас стоит') : h('button.btn', { onclick: (e) => act(async () => {
+          e.currentTarget.disabled = true;
+          await call('installVersion', i.id, v.id, f.file, kind);
+          dlg.close();
+          toast(`«${name}» теперь версии ${v.number}`);
+          render();
+        }) }, 'Поставить'),
+      ))) : h('div.empty', {}, 'Других версий под эту сборку нет.'),
+    ),
+    [closeBtn('Закрыть')]);
 }
 
 async function makeShortcut(i) {
@@ -1061,7 +1211,7 @@ function viewBrowse(into) {
   // Что уже стоит в экземпляре: узнаём один раз до первого поиска, кнопки строятся уже с этим знанием
   let have = new Map();
   const known = browse.type === 'mod' ? call('contentInfo', i.id).then((list) => (have = new Map(list.filter((m) => m.projectId).map((m) => [m.projectId, m]))), () => {}) : Promise.resolve();
-  searchPanel('Моды', hint, into ? null : types,
+  searchPanel('Добавить в сборку', hint, into ? null : types,
     async (query, offset) => (await known, call('search', { query, offset, sort: browse.sort, category: browse.category, type: browse.type, mc: i.mc, loader: i.loader?.type })),
     (hit) => {
       const mine = have.get(hit.id);
@@ -1085,6 +1235,13 @@ function viewBrowse(into) {
         onclick: async () => {
           btn.disabled = true;
           btn.textContent = mine ? 'Обновляю…' : 'Ставлю…';
+          if (!mine && browse.type === 'mod') {
+            // Сначала покажем, какие библиотеки докачаются вместе с модом
+            const plan = await act(() => call('planInstall', i.id, hit.id, browse.type));
+            if (!plan) return (btn.disabled = false), (btn.textContent = label);
+            if (plan.deps.length && !(await confirmDeps(plan))) return (btn.disabled = false), (btn.textContent = label);
+            btn.textContent = 'Ставлю…';
+          }
           const done = await act(() => (mine ? (i.isPack ? Promise.reject(new Error('Моды сборки сервера обновляют админы')) : call('updateContent', i.id, [mine.file])) : call('installProject', i.id, hit.id, browse.type)));
           if (done?.extra) toast(`Вместе с шейдером поставлен ${done.extra} — без него шейдеры не работают`);
           btn.replaceChildren(...(done ? [icon('check', 16), 'Установлен'] : [label]));
@@ -1094,6 +1251,21 @@ function viewBrowse(into) {
       }, label);
       return mine ? btn : h('div.inline', {}, qbtn, btn);
     }, into);
+}
+
+// -> Promise<boolean>: игрок согласился поставить мод вместе с зависимостями
+function confirmDeps(plan) {
+  return new Promise((resolve) => {
+    let answered = false;
+    const answer = (v) => () => ((answered = true), dlg.close(), resolve(v));
+    dlg.addEventListener('close', () => !answered && resolve(false), { once: true });
+    dialog(`«${plan.title}» ${plan.version}`,
+      h('div.stack', {},
+        h('p', {}, 'Для работы этого мода нужны библиотеки — они поставятся автоматически:'),
+        h('div.rows', {}, plan.deps.map((d, n) => h('div.row', {}, h('span.n', {}, String(n + 1).padStart(2, '0')), h('div.body', {}, h('b', {}, d.title))))),
+      ),
+      [h('button.btn', { onclick: answer(false) }, 'Отмена'), h('button.btn.primary', { onclick: answer(true) }, `Установить всё (${plan.deps.length + 1})`)]);
+  });
 }
 
 // Строка очереди внизу поиска: что набрано и кнопка «Установить всё»
@@ -1393,9 +1565,24 @@ async function loginMicrosoft() {
 
 // ---------- настройки ----------
 let settingsTab = 'game';
-const SETTINGS_TABS = [['game', 'Игра'], ['look', 'Оформление'], ['launch', 'Запуск и обновления'], ['notify', 'Уведомления и трей'], ['diag', 'Диагностика'], ['about', 'О лаунчере']];
+// Найденные Java: выбрать одну из списка
+async function javaFinder(input, set) {
+  dialog('Поиск Java', h('p.muted', {}, 'Ищу Java на компьютере…'), [closeBtn()]);
+  const list = (await act(() => call('findJavas'))) ?? [];
+  if (!dlg.open) return;
+  dlg.classList.add('wide');
+  dialog('Найденные Java',
+    list.length ? h('div.rows.scroll', {}, list.map((j) => h('div.row', {},
+      h('span.chip.hot', {}, `Java ${j.major ?? '?'}`),
+      h('div.body', {}, h('b', {}, j.version ? `${j.version}${j.vendor ? ` · ${j.vendor}` : ''}` : 'Версия неизвестна'), h('span.wrap', {}, `${j.source} · ${j.path}`)),
+      h('button.btn', { onclick: () => ((input.value = j.path), set({ javaPath: j.path }), dlg.close(), toast(`Выбрана Java ${j.major ?? ''}`)) }, 'Выбрать'),
+    ))) : h('p.muted', {}, 'Java не нашлась. Ничего страшного: с включённой автозагрузкой лаунчер скачает нужную сам.'),
+    [closeBtn('Закрыть')]);
+}
+
+const SETTINGS_TABS = [['game', 'Игра'], ['java', 'Java и память'], ['look', 'Оформление'], ['launch', 'Запуск и обновления'], ['notify', 'Уведомления и трей'], ['diag', 'Диагностика'], ['about', 'О лаунчере']];
 // Какой раздел к какой вкладке относится — по заголовку панели
-const SETTINGS_OF = { 'Игра': 'game', 'Оформление': 'look', 'Интерфейс': 'look', 'Запуск и обновления': 'launch', 'Фоновая работа и уведомления': 'notify', 'Диагностика и кэш': 'diag', 'Поддержать лаунчер': 'about', 'Данные': 'about', 'О лаунчере': 'about' };
+const SETTINGS_OF = { 'Игра': 'game', 'Установка Java': 'java', 'Память': 'java', 'Аргументы Java': 'java', 'Скрытые предупреждения': 'diag', 'Оформление': 'look', 'Интерфейс': 'look', 'Запуск и обновления': 'launch', 'Фоновая работа и уведомления': 'notify', 'Диагностика и кэш': 'diag', 'Поддержать лаунчер': 'about', 'Данные': 'about', 'О лаунчере': 'about' };
 
 function viewSettings() {
   const cfg = S.config;
@@ -1443,20 +1630,42 @@ function viewSettings() {
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.discordPresence !== false, onchange: (e) => set({ discordPresence: e.target.checked }) }), 'Показывать в Discord, что я играю'),
     ),
     h('section.panel.glass', {},
+      h('h3', {}, 'Установка Java'),
+      h('label.field', {}, 'Исполняемый файл Java', java),
+      h('div.actions', {},
+        h('button.btn', { onclick: () => javaFinder(java, set) }, icon('search', 16), 'Найти'),
+        h('button.btn', { onclick: async () => { const p = await act(() => call('pickJava')); if (p) (java.value = p), set({ javaPath: p }); } }, 'Обзор…'),
+        cfg.javaPath && h('button.btn', { onclick: () => ((java.value = ''), set({ javaPath: '' })) }, 'Подбирать автоматически'),
+      ),
+      h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.autoJava !== false, onchange: (e) => set({ autoJava: e.target.checked }) }), 'Автозагрузка Java от Mojang — нужная версия под каждую версию игры'),
+      h('p.muted', {}, 'Пустое поле — лаунчер сам скачает и подберёт Java. Свою указывай, только если знаешь зачем: Minecraft 1.20.5 и новее нужна Java 21, 1.18–1.20.4 — Java 17.'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Память'),
+      h('div.form', {},
+        h('label.field', {}, 'Минимум (-Xms), МБ', h('input', { type: 'number', min: 256, max: S.totalMem, step: 256, value: cfg.minMemory ?? 512, onchange: (e) => set({ minMemory: Math.max(256, Number(e.target.value) || 512) }) })),
+        h('label.field', {}, 'Максимум (-Xmx), МБ', h('input', { type: 'number', min: 1024, max: S.totalMem, step: 256, value: cfg.memory, onchange: (e) => set({ memory: Math.max(1024, Number(e.target.value) || 4096) }).then(() => viewSettings()) })),
+      ),
+      h('label.field', {}, h('span', {}, 'Ползунком: ', memLabel, ` из ${S.totalMem} МБ на компьютере`), memory),
+      h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.warnLowMemory !== false, onchange: (e) => set({ warnLowMemory: e.target.checked }) }), 'Предупреждать при недостатке свободной памяти'),
+      h('div.actions', {},
+        h('button.btn.primary', { onclick: () => act(async () => { const t = await call('tune'); toast(`Подобрано: ${t.memory} МБ из ${t.total} МБ, флаги G1 для ${t.cpus} ядер`); await refresh(); }) }, icon('wand', 16), 'Подобрать под мой компьютер'),
+      ),
+      h('p.muted', {}, 'PermGen не нужен: его убрали ещё в Java 8, современные версии игры его не используют.'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Аргументы Java'),
+      h('textarea.args', { rows: 5, value: cfg.jvmArgs ?? '', placeholder: 'Например: -XX:+UseZGC -XX:+ZGenerational', spellcheck: false, onchange: (e) => set({ jvmArgs: e.target.value.trim() }) }),
+      h('p.muted', {}, 'По одному или через пробел. Неверный аргумент не даст игре запуститься — если так вышло, очисти поле.'),
+    ),
+    h('section.panel.glass', {},
       h('h3', {}, 'Игра'),
-      h('label.field', {}, h('span', {}, 'Память для игры: ', memLabel, ` из ${S.totalMem} МБ на компьютере`), memory),
-      h('label.field', {}, 'Аргументы JVM', text('jvmArgs', 'Например: -XX:+UseZGC')),
-      h('label.field', {}, 'Путь к Java', h('div.inline', {}, java, h('button.btn', { type: 'button', onclick: async () => { const p = await act(() => call('pickJava')); if (p) (java.value = p), set({ javaPath: p }); } }, 'Выбрать…'))),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.autoJoin, onchange: (e) => set({ autoJoin: e.target.checked }) }), 'Сразу заходить на сервер при запуске сборки'),
       h('div.form', {},
         h('label.field', {}, 'Когда игра запущена', h('select', { onchange: (e) => set({ onLaunch: e.target.value }) }, option({ keep: 'Лаунчер остаётся открытым', minimize: 'Свернуть лаунчер', hide: 'Спрятать в трей, вернуть после игры' }, cfg.onLaunch))),
         h('label.field', {}, 'Окно игры', h('select', { onchange: (e) => { const [w, hh] = e.target.value.split('x').map(Number); set({ gameWidth: w || 0, gameHeight: hh || 0 }); } }, option({ '0x0': 'Как решит игра', '854x480': '854 × 480', '1280x720': '1280 × 720', '1600x900': '1600 × 900', '1920x1080': '1920 × 1080', '2560x1440': '2560 × 1440' }, `${cfg.gameWidth || 0}x${cfg.gameHeight || 0}`))),
       ),
       h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.gameFullscreen, onchange: (e) => set({ gameFullscreen: e.target.checked }) }), 'Запускать игру на весь экран'),
-      h('div.actions', {},
-        h('button.btn.primary', { onclick: () => act(async () => { const t = await call('tune'); toast(`Подобрано: ${t.memory} МБ из ${t.total} МБ, флаги G1 для ${t.cpus} ядер`); await refresh(); }) }, 'Подобрать под мой компьютер'),
-        h('span.muted', {}, 'Выставит память и флаги сборщика мусора по объёму ОЗУ и числу модов.'),
-      ),
     ),
     h('section.panel.glass', {},
       h('h3', {}, 'Оформление'),
@@ -1504,6 +1713,11 @@ function viewSettings() {
       h('h3', {}, 'Поддержать лаунчер'),
       h('p.muted', {}, 'Поддержка идёт не серверу, а лаунчеру: все деньги — на развитие ShizoLauncher.'),
       h('div.actions', {}, h('button.btn.primary', { onclick: supportDialog }, icon('heart', 16), 'Поддержать')),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Скрытые предупреждения'),
+      h('p.muted', {}, cfg.modWarn === false ? 'Окно «Есть вероятность, что сборка не запустится» скрыто.' : 'Скрытых предупреждений нет.'),
+      h('div.actions', {}, h('button.btn', { disabled: cfg.modWarn !== false, onclick: () => set({ modWarn: true }).then(() => (toast('Предупреждения снова будут показываться'), viewSettings())) }, 'Показывать снова')),
     ),
     h('section.panel.glass', {},
       h('h3', {}, 'Данные'),

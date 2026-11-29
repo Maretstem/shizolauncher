@@ -178,3 +178,21 @@ export async function checkMods(gameDir, loader) {
   }
   return { checked: mods.length, problems: findProblems(mods, loader) };
 }
+
+// Иконка мода из jar (fabric.mod.json "icon", quilt "metadata.icon", mods.toml "logoFile") -> data:-URL или null
+export function modIcon(buf) {
+  try {
+    const entries = zipEntries(buf);
+    const text = (name) => (entries.has(name) ? zipRead(buf, entries.get(name)).toString('utf8') : null);
+    const pick = (icon) => (typeof icon === 'string' ? icon : icon && typeof icon === 'object' ? Object.entries(icon).sort((a, b) => Number(a[0]) - Number(b[0])).find(([size]) => Number(size) >= 32)?.[1] ?? Object.values(icon)[0] : null);
+    const fabric = text('fabric.mod.json');
+    const quilt = text('quilt.mod.json');
+    const toml = text('META-INF/neoforge.mods.toml') ?? text('META-INF/mods.toml');
+    const file = (fabric && pick(looseJson(fabric).icon)) || (quilt && pick(looseJson(quilt).quilt_loader?.metadata?.icon)) || toml?.match(/^\s*logoFile\s*=\s*"([^"]+)"/m)?.[1];
+    const entry = file && entries.get(String(file).replace(/^\//, ''));
+    if (!entry || entry.size > 256 * 1024 || !/\.png$/i.test(file)) return null;
+    return `data:image/png;base64,${zipRead(buf, entry).toString('base64')}`;
+  } catch {
+    return null;
+  }
+}

@@ -886,3 +886,107 @@ test('свой скин офлайн-аккаунта: локальный сер
   }
 });
 
+
+test('миры и серверы: NBT читается и пишется, level.dat в gzip, servers.dat без потерь', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const zlib = await import('node:zlib');
+  const { readNbt, writeNbt } = await import('../src/main/core/nbt.js');
+  const { listWorlds, listServers, addServer, removeServer } = await import('../src/main/core/worlds.js');
+  const back = readNbt(writeNbt({ a: 'текст', n: 7, b: true, l: 5n, list: [{ x: 1 }, { x: 2 }], o: { s: 'x' } }));
+  assert.deepEqual(back, { a: 'текст', n: 7, b: 1, l: 5n, list: [{ x: 1 }, { x: 2 }], o: { s: 'x' } });
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-worlds-'));
+  try {
+    await fs.mkdir(path.join(dir, 'saves', 'Мир 1'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'saves', 'Мир 1', 'level.dat'), zlib.gzipSync(writeNbt({ Data: { LevelName: 'Мой замок', GameType: 1, allowCommands: true, LastPlayed: 1700000000000n, Version: { Name: '1.21.1' } } })));
+    await fs.writeFile(path.join(dir, 'saves', 'Мир 1', 'icon.png'), 'PNG');
+    await fs.mkdir(path.join(dir, 'saves', 'битый'), { recursive: true });
+    await fs.writeFile(path.join(dir, 'saves', 'битый', 'level.dat'), 'мусор');
+    const worlds = await listWorlds(dir);
+    const castle = worlds.find((w) => w.folder === 'Мир 1');
+    assert.deepEqual([castle.name, castle.mode, castle.cheats, castle.version, castle.icon, castle.lastPlayed], ['Мой замок', 'Творческий', true, '1.21.1', true, 1700000000000]);
+    assert.equal(worlds.find((w) => w.folder === 'битый').name, 'битый'); // повреждённый level.dat не ломает список
+
+    // servers.dat как у игры: незнакомые поля (acceptTextures, icon) переживают добавление и удаление
+    await fs.writeFile(path.join(dir, 'servers.dat'), writeNbt({ servers: [{ name: 'Старый', ip: 'old.example.com', icon: 'AAAA', acceptTextures: true }] }));
+    await addServer(dir, 'SHIZOSTAN', 'play.shizostan.fun');
+    await assert.rejects(addServer(dir, 'дубль', 'PLAY.shizostan.fun'), /уже в списке/);
+    await assert.rejects(addServer(dir, 'x', 'не адрес!'), /Адрес/);
+    let list = await listServers(dir);
+    assert.deepEqual(list.map((s) => [s.name, s.ip, !!s.icon]), [['Старый', 'old.example.com', true], ['SHIZOSTAN', 'play.shizostan.fun', false]]);
+    assert.equal(list[0].raw.acceptTextures, 1);
+    await removeServer(dir, 'old.example.com');
+    list = await listServers(dir);
+    assert.deepEqual(list.map((s) => s.ip), ['play.shizostan.fun']);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('поиск Java по папкам и иконка мода из jar', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const { findJavas } = await import('../src/main/core/java.js');
+  const { modIcon } = await import('../src/main/core/modcheck.js');
+  const { zipFiles } = await import('../src/main/core/net.js');
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-java-'));
+  try {
+    const jdk = (home, version) => Promise.all([
+      fs.mkdir(path.join(home, 'bin'), { recursive: true }).then(() => fs.writeFile(path.join(home, 'bin', process.platform === 'win32' ? 'javaw.exe' : 'java'), '')),
+      fs.writeFile(path.join(home, 'release'), `JAVA_VERSION="${version}"\nIMPLEMENTOR="Eclipse Adoptium"\n`).catch(async () => { await fs.mkdir(home, { recursive: true }); await fs.writeFile(path.join(home, 'release'), `JAVA_VERSION="${version}"\n`); }),
+    ]);
+    await fs.mkdir(path.join(tmp, 'pf', 'Eclipse Adoptium', 'jdk-17'), { recursive: true });
+    await jdk(path.join(tmp, 'pf', 'Eclipse Adoptium', 'jdk-17'), '17.0.9');
+    await fs.mkdir(path.join(tmp, 'root', 'runtimes', 'java-runtime-delta', 'windows-x64', 'java-runtime-delta'), { recursive: true });
+    await jdk(path.join(tmp, 'root', 'runtimes', 'java-runtime-delta', 'windows-x64', 'java-runtime-delta'), '21.0.3');
+    const found = await findJavas(path.join(tmp, 'root'), { ProgramFiles: path.join(tmp, 'pf'), APPDATA: path.join(tmp, 'none'), LOCALAPPDATA: path.join(tmp, 'none') });
+    assert.deepEqual(found.map((j) => [j.major, j.source]).filter(([, s]) => s !== 'IntelliJ'), [[21, 'ShizoLauncher'], [17, 'Eclipse Adoptium']]);
+
+    // jar с fabric.mod.json и иконкой
+    const mod = path.join(tmp, 'mod');
+    await fs.mkdir(path.join(mod, 'assets', 'x'), { recursive: true });
+    await fs.writeFile(path.join(mod, 'fabric.mod.json'), JSON.stringify({ id: 'x', icon: { 16: 'assets/x/i16.png', 64: 'assets/x/icon.png' } }));
+    await fs.writeFile(path.join(mod, 'assets', 'x', 'icon.png'), 'ICON64');
+    await fs.writeFile(path.join(mod, 'assets', 'x', 'i16.png'), 'ICON16');
+    await zipFiles(path.join(tmp, 'x.jar'), mod, ['fabric.mod.json', 'assets']);
+    assert.equal(modIcon(await fs.readFile(path.join(tmp, 'x.jar'))), `data:image/png;base64,${Buffer.from('ICON64').toString('base64')}`);
+    assert.equal(modIcon(Buffer.from('не zip')), null);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Modrinth: план установки показывает недостающие библиотеки, список версий — под сборку', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const http = await import('node:http');
+  const { planInstall, listVersions } = await import('../src/main/core/modrinth.js');
+  const { createInstance } = await import('../src/main/core/instances.js');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-plan-'));
+  const ver = (id, deps = []) => [{ id: `v-${id}`, version_number: '1.0', name: id, date_published: '2026-01-01', version_type: 'release', files: [{ primary: true, filename: `${id}.jar` }], dependencies: deps.map((d) => ({ project_id: d, dependency_type: 'required' })) }];
+  let lastQuery = '';
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://x');
+    const m = u.pathname.match(/^\/project\/([^/]+)\/version$/);
+    if (m) {
+      lastQuery = u.search;
+      return res.end(JSON.stringify({ map: ver('map', ['lib', 'api']), lib: ver('lib', ['api']), api: ver('api') }[m[1]] ?? []));
+    }
+    if (u.pathname === '/projects') return res.end(JSON.stringify(JSON.parse(u.searchParams.get('ids')).map((id) => ({ id, title: `Title ${id}` }))));
+    res.writeHead(404).end('{}');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const api = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const inst = await createInstance(root, { name: 'p', mc: '1.21.1', loader: { type: 'fabric', version: '0.16' } });
+    const plan = await planInstall(root, inst.id, 'map', 'mod', api);
+    assert.deepEqual([plan.title, plan.deps.map((d) => d.title)], ['Title map', ['Title lib', 'Title api']]); // api один раз, хоть и нужен двоим
+    const versions = await listVersions(root, inst.id, 'map', 'mod', api);
+    assert.deepEqual(versions.map((v) => v.file), ['map.jar']);
+    assert.match(decodeURIComponent(lastQuery), /game_versions=\["1\.21\.1"\]&loaders=\["fabric"\]/);
+  } finally {
+    server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

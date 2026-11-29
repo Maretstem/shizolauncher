@@ -15,6 +15,8 @@ import { readJson, useFetch, writeJson } from './core/net.js';
 import { fetchPack, PACK_ID, packStatus, syncPack } from './core/pack.js';
 import { diffNews, fetchDevlog, wanted } from './core/devlog.js';
 import { loadSkin } from './core/skin.js';
+import { findJavas } from './core/java.js';
+import { addServer, listServers, listWorlds, removeServer, worldDir } from './core/worlds.js';
 import { getLocalSkin, removeLocalSkin, setLocalSkin, startSkinServer } from './core/localskin.js';
 import { exportMrpack, exportPrism, findInstances, importArchive, importInstance } from './core/transfer.js';
 import { checkUpdate, downloadUpdate } from './core/update.js';
@@ -33,7 +35,7 @@ app.setPath('userData', path.join(ROOT, 'electron'));
 useFetch((url, init) => net.fetch(url, init));
 
 const brand = JSON.parse(readFileSync(path.join(here, '../../launcher.config.json'), 'utf8'));
-const DEFAULTS = { memory: 4096, javaPath: '', jvmArgs: '', autoJoin: true, selected: null, current: PACK_ID, theme: 'sunset', accent: '', bgImage: '', bgBlur: 0, bgDim: 45, autoClean: true, bgUpdate: true, discordPresence: true, modCheck: true, autostart: false, closeToTray: false, notifications: true, notify: { launcher: true, pack: true, news: true, devlog: true }, onLaunch: 'keep', gameWidth: 0, gameHeight: 0, gameFullscreen: false, uiMode: 'modern', sortBy: 'played', collapsedGroups: [], showServerPack: true, autoUpdate: true, splash: true, liveBg: true, uiScale: 100, calm: false };
+const DEFAULTS = { memory: 4096, javaPath: '', jvmArgs: '', autoJoin: true, selected: null, current: PACK_ID, theme: 'sunset', accent: '', bgImage: '', bgBlur: 0, bgDim: 45, autoClean: true, bgUpdate: true, discordPresence: true, modCheck: true, autostart: false, closeToTray: false, notifications: true, notify: { launcher: true, pack: true, news: true, devlog: true }, onLaunch: 'keep', gameWidth: 0, gameHeight: 0, gameFullscreen: false, uiMode: 'modern', sortBy: 'played', collapsedGroups: [], showServerPack: true, autoUpdate: true, splash: true, liveBg: true, uiScale: 100, calm: false, minMemory: 512, autoJava: true, warnLowMemory: true, modWarn: true };
 const HOSTS = { 'Серверы Minecraft': 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', Fabric: 'https://meta.fabricmc.net/v2/versions/loader', Modrinth: 'https://api.modrinth.com/v2/tag/loader', 'Ely.by': 'https://authserver.ely.by/' };
 // Картинки с диска (скриншоты, свой фон) окно получает только через эту схему — прямого доступа к файлам у него нет
 protocol.registerSchemesAsPrivileged([{ scheme: 'shizo', privileges: { standard: true, secure: true } }]);
@@ -288,6 +290,24 @@ const handlers = {
     await shell.openPath(dir);
   },
   listScreenshots: (id) => instances.listScreenshots(ROOT, id),
+  listWorlds: (id) => listWorlds(instances.gameDir(ROOT, id)),
+  openWorld: (id, folder) => shell.openPath(worldDir(instances.gameDir(ROOT, id), folder)),
+  async removeWorld(id, folder) {
+    if (games.has(id)) throw new Error('Сначала закрой игру');
+    await shell.trashItem(worldDir(instances.gameDir(ROOT, id), folder)); // в корзину — можно вернуть
+  },
+  listServers: (id) => listServers(instances.gameDir(ROOT, id)).then((l) => l.map(({ raw, ...s }) => s)),
+  pingServer: (address) => ping(String(address)),
+  async addServer(id, name, ip) {
+    if (games.has(id)) throw new Error('Сначала закрой игру — она перезапишет список серверов при выходе');
+    await addServer(instances.gameDir(ROOT, id), name, ip);
+  },
+  async removeServer(id, ip) {
+    if (games.has(id)) throw new Error('Сначала закрой игру — она перезапишет список серверов при выходе');
+    await removeServer(instances.gameDir(ROOT, id), ip);
+  },
+  findJavas: () => findJavas(ROOT),
+  memInfo: () => ({ total: Math.floor(os.totalmem() / 1048576), free: Math.floor(os.freemem() / 1048576) }),
   removeScreenshot: (id, file) => shell.trashItem(instances.screenshotFile(ROOT, id, file)), // в корзину, а не насовсем
   copyScreenshot: (id, file) => void clipboard.writeImage(nativeImage.createFromPath(instances.screenshotFile(ROOT, id, file))),
   showScreenshot: (id, file) => void shell.showItemInFolder(instances.screenshotFile(ROOT, id, file)),
@@ -359,10 +379,12 @@ const handlers = {
 
   // --- игра ---
   // force — запустить, даже если проверка модов нашла проблемы
-  play(id, force) {
+  // server — адрес из списка серверов сборки: игра сразу зайдёт туда
+  play(id, force, server) {
     if (games.has(id)) throw new Error('Игра уже запущена');
     return job(id, async (opts) => {
       const cfg = config();
+      if (cfg.autoJava === false && !cfg.javaPath) throw new Error('Автозагрузка Java выключена, а своя Java не указана — выбери её в настройках → Java');
       let account = accounts.find((a) => a.id === cfg.selected);
       if (!account) throw new Error('Сначала добавь аккаунт');
       const tail = []; // хвост журнала для разбора причин вылета
@@ -383,7 +405,7 @@ const handlers = {
       }
       const inst = await instances.getInstance(ROOT, id);
       if (!inst) throw new Error(id === PACK_ID ? 'Сборка сервера ещё не настроена: укажи адрес pack.json в настройках' : 'Экземпляр не найден');
-      if (!force && cfg.modCheck !== false && inst.loader) {
+      if (!force && cfg.modCheck !== false && cfg.modWarn !== false && inst.loader) {
         opts.onProgress({ label: 'Проверяю моды', files: 0, totalFiles: 1, bytes: 0, totalBytes: 0 });
         const check = await checkMods(instances.gameDir(ROOT, id), inst.loader.type);
         if (check.problems.length) return { problems: check.problems }; // окно спросит игрока, запускать ли всё равно
@@ -403,12 +425,13 @@ const handlers = {
         gameDir: instances.gameDir(ROOT, id),
         account,
         memory: inst.memory || cfg.memory,
+        minMemory: Number(cfg.minMemory) || undefined,
         jvmArgs: (inst.jvmArgs || cfg.jvmArgs).split(/\s+/).filter(Boolean),
         width: cfg.gameWidth || undefined,
         height: cfg.gameHeight || undefined,
         fullscreen: !!cfg.gameFullscreen,
         javaPath: inst.javaPath || cfg.javaPath,
-        server: id === PACK_ID && cfg.autoJoin && cfg.serverAddress ? parseAddress(cfg.serverAddress) : null,
+        server: server ? parseAddress(String(server)) : id === PACK_ID && cfg.autoJoin && cfg.serverAddress ? parseAddress(cfg.serverAddress) : null,
         // authlib-injector направляет игру на нужный сервер авторизации: Ely.by или свой
         agent: skinServer ? { jar: await ensureAuthlibInjector(ROOT), target: skinServer.url } : await authAgent(ROOT, account),
         onLog: log,
@@ -619,6 +642,12 @@ const handlers = {
   // --- Modrinth ---
   search: (params) => modrinth.search(params),
   contentInfo: (id) => modrinth.contentInfo(ROOT, id),
+  modVersions: (id, projectId, type) => modrinth.listVersions(ROOT, id, projectId, type),
+  planInstall: (id, projectId, type) => modrinth.planInstall(ROOT, id, projectId, type),
+  installVersion(id, versionId, replace, kind) {
+    if (games.has(id)) throw new Error('Сначала закрой игру');
+    return job(`version:${id}`, (opts) => modrinth.installVersion(ROOT, id, versionId, replace, kind, opts));
+  },
   updateContent(id, files) {
     if (id === PACK_ID) throw new Error('Моды сборки сервера обновляют админы — иначе на сервер не пустит');
     if (games.has(id)) throw new Error('Сначала закрой игру');
@@ -704,6 +733,7 @@ app.whenReady().then(async () => {
       const file =
         url.hostname === 'shot' ? instances.screenshotFile(ROOT, parts[0], parts[1])
         : url.hostname === 'icon' ? instances.iconFile(ROOT, parts[0], parts[1])
+        : url.hostname === 'world' ? path.join(worldDir(instances.gameDir(ROOT, parts[0]), parts[1]), 'icon.png')
         : url.hostname === 'bg' && /^background\.(png|jpe?g|webp|gif|mp4|webm)$/.test(parts[0]) ? path.join(ROOT, parts[0])
         : null;
       if (!file) throw new Error('нет такого ресурса');
