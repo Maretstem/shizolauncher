@@ -25,7 +25,7 @@ import { showPresence } from './core/discord.js';
 import { findSources, importFrom } from './core/importer.js';
 import { disableLowEnd, enableLowEnd } from './core/lowend.js';
 import { checkMods } from './core/modcheck.js';
-import { freshAddress, parseAddress, ping } from './core/ping.js';
+import { parseAddress, ping } from './core/ping.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // Своя папка: %APPDATA%\Shizolauncher занята старым лаунчером
@@ -423,17 +423,6 @@ const handlers = {
       accounts = accounts.map((a) => (a.id === account.id ? account : a));
       await saveAccounts();
 
-      // Куда заходить: свежий адрес в обход кэша DNS у игрока (после смены хостинга старый адрес живёт часами)
-      const joinAddress = server ? String(server) : id === PACK_ID && cfg.autoJoin && cfg.serverAddress ? cfg.serverAddress : null;
-      let joinTo = joinAddress ? parseAddress(joinAddress) : null;
-      if (joinAddress) {
-        const fresh = await freshAddress(joinAddress).catch(() => null);
-        if (fresh) {
-          joinTo = fresh;
-          log(`[лаунчер] Сервер ${joinAddress} сейчас находится на ${fresh.target} (${fresh.host}:${fresh.port})\n`);
-        }
-      }
-
       const child = await launch({
         ...opts,
         root: ROOT,
@@ -447,7 +436,8 @@ const handlers = {
         height: cfg.gameHeight || undefined,
         fullscreen: !!cfg.gameFullscreen,
         javaPath: inst.javaPath || cfg.javaPath,
-        server: joinTo,
+        // Только адрес как есть (play.shizostan.fun): порт игра найдёт сама по SRV-записи, IP хостинга игрокам не виден
+        server: server ? parseAddress(String(server)) : id === PACK_ID && cfg.autoJoin && cfg.serverAddress ? parseAddress(cfg.serverAddress) : null,
         // authlib-injector направляет игру на нужный сервер авторизации: Ely.by или свой
         systemProxy: !skinServer,
         agent: skinServer ? { jar: await ensureAuthlibInjector(ROOT), target: skinServer.url, prefetched: skinServer.prefetched } : await authAgent(ROOT, account),

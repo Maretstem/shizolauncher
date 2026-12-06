@@ -1047,14 +1047,3 @@ test('сборка: адрес хостинга в обход домена сч�
   }
 });
 
-test('свежий адрес сервера в обход кэша DNS', async () => {
-  const { freshAddress } = await import('../src/main/core/ping.js');
-  const answers = { '_minecraft._tcp.play.shizostan.fun SRV': ['0 5 16059 connect.shizostan.fun.'], 'connect.shizostan.fun A': ['93.184.171.177'], 'mc.example.com A': ['5.6.7.8'] };
-  const resolver = { doh: async (name, type) => answers[`${name} ${type}`] ?? [], dns: { resolveSrv: async () => [], resolve4: async () => [] } };
-  assert.deepEqual(await freshAddress('play.shizostan.fun', resolver), { host: '93.184.171.177', port: 16059, explicit: true, target: 'connect.shizostan.fun:16059' });
-  assert.deepEqual(await freshAddress('mc.example.com', resolver), { host: '5.6.7.8', port: 25565, explicit: true, target: 'mc.example.com:25565' }); // SRV нет — порт по умолчанию
-  assert.equal(await freshAddress('1.2.3.4:25565', resolver), null); // уже IP — как есть
-  // Публичные DNS недоступны — берём обычный DNS
-  const offline = { doh: async () => null, dns: { resolveSrv: async () => [{ name: 'connect.shizostan.fun', port: 16059 }], resolve4: async () => ['93.184.171.177'] } };
-  assert.equal((await freshAddress('play.shizostan.fun', offline)).port, 16059);
-});
