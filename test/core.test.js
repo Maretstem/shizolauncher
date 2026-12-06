@@ -1003,6 +1003,9 @@ test('сборка: свой сервер первым, настройки иг�
     assert.equal(await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }, 'old.shizostan.fun'), true);
     assert.deepEqual((await listServers(dir)).map((s) => s.ip), ['play.shizostan.fun', 'friend.example.com']); // старый адрес заменён
     assert.equal(await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }), false); // уже на месте — файл не трогаем
+    await addServer(dir, 'Сервер Minecraft', 'play.shizostan.fun:25565'); // запись от быстрого входа старых версий
+    assert.equal(await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }), true);
+    assert.deepEqual((await listServers(dir)).map((s) => s.ip), ['play.shizostan.fun', 'friend.example.com']);
 
     let applied = await applyOptions(dir, { 'key_key.jump': 'key.keyboard.space', lang: 'ru_ru' });
     await fs.writeFile(path.join(dir, 'options.txt'), (await fs.readFile(path.join(dir, 'options.txt'), 'utf8')).replace('lang:ru_ru', 'lang:en_us')); // игрок сменил язык сам
@@ -1019,3 +1022,27 @@ test('сборка: свой сервер первым, настройки иг�
   }
 });
 
+
+test('сборка: адрес хостинга в обход домена считается тем же сервером', async () => {
+  const fs = (await import('node:fs/promises')).default;
+  const os = (await import('node:os')).default;
+  const { serverAliases } = await import('../src/main/core/pack.js');
+  const { addServer, listServers, pinServer } = await import('../src/main/core/worlds.js');
+  const dns = {
+    resolveSrv: async (q) => (q === '_minecraft._tcp.play.shizostan.fun' ? [{ name: 'connect.shizostan.fun', port: 16059 }] : []),
+    resolve4: async (h) => ({ 'connect.shizostan.fun': ['93.184.171.177'], 'msk2.netrix.pw': ['93.184.171.177'], 'friend.example.com': ['1.1.1.1'] })[h] ?? [],
+  };
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-alias-'));
+  try {
+    await addServer(dir, 'Хостинг', 'msk2.netrix.pw:16059');
+    await addServer(dir, 'Друг', 'friend.example.com:16059');
+    await addServer(dir, 'Старый', 'play.shizostan.fun:25565');
+    const aliases = await serverAliases(dir, 'play.shizostan.fun', dns);
+    assert.deepEqual(aliases, ['connect.shizostan.fun:16059', 'msk2.netrix.pw:16059']);
+    await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }, undefined, aliases);
+    assert.deepEqual((await listServers(dir)).map((s) => s.ip), ['play.shizostan.fun', 'friend.example.com:16059']);
+    assert.deepEqual(await serverAliases(dir, '1.2.3.4:25565', dns), []); // адрес с портом — SRV нет
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

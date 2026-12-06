@@ -77,11 +77,16 @@ export async function removeServer(gameDir, ip) {
 
 // Сервер сборки всегда первым в списке. prevIp — адрес, который ставили в прошлый раз (панель могла его сменить).
 // Имя и значок, которые игра сохранила для записи, не теряются. -> true, если список изменился
-export async function pinServer(gameDir, { name, ip }, prevIp) {
+// aliases — другие адреса того же сервера (например, адрес у хостинга в обход домена): тоже убираются
+export async function pinServer(gameDir, { name, ip }, prevIp, aliases = []) {
   const list = await listServers(gameDir);
-  const same = (s) => s.ip.toLowerCase() === ip.toLowerCase() || (prevIp && s.ip.toLowerCase() === prevIp.toLowerCase());
+  // Тот же сервер под другим видом: прошлый адрес из панели или адрес с портом 25565 по умолчанию —
+  // такие записи игра сама добавляла при быстром входе, когда старые версии лаунчера передавали «адрес:25565»
+  const forms = (a) => (a ? [a.toLowerCase(), ...(a.includes(':') ? [] : [`${a.toLowerCase()}:25565`])] : []);
+  const known = new Set([...forms(ip), ...forms(prevIp), ...aliases.map((a) => a.toLowerCase())]);
+  const same = (s) => known.has(s.ip.toLowerCase());
   const old = list.find(same);
-  if (list[0] && list[0].ip.toLowerCase() === ip.toLowerCase() && list[0].name === name) return false;
+  if (list[0] && list[0].ip.toLowerCase() === ip.toLowerCase() && list[0].name === name && list.filter(same).length === 1) return false;
   await saveServers(gameDir, [{ name, ip, raw: old?.raw ?? {} }, ...list.filter((s) => !same(s))]);
   return true;
 }

@@ -8,7 +8,8 @@
 import fs from 'node:fs/promises';
 import { createInstance, gameDir, getInstance, updateInstance } from './instances.js';
 import { downloadAll, fetchJson, httpsUrl, safeJoin } from './net.js';
-import { pinServer } from './worlds.js';
+import { listServers, pinServer } from './worlds.js';
+import dns from 'node:dns/promises';
 import path from 'node:path';
 
 export const PACK_ID = 'shizostan';
@@ -75,6 +76,24 @@ export async function applyOptions(dir, options, applied = {}) {
   return now;
 }
 
+// Записи в списке серверов, которые ведут на тот же сервер в обход домена: домен по SRV-записи указывает
+// на хост:порт хостинга (play.shizostan.fun -> connect.shizostan.fun:16059 = msk2.netrix.pw:16059).
+// Совпадение — тот же порт и тот же IP. Нет сети — ничего не считаем лишним.
+export async function serverAliases(gameDir, address, resolve = dns) {
+  if (address.includes(':')) return [];
+  const [srv] = await resolve.resolveSrv(`_minecraft._tcp.${address}`).catch(() => []);
+  if (!srv) return [];
+  const ips = async (host) => new Set(await resolve.resolve4(host).catch(() => []));
+  const target = await ips(srv.name);
+  const out = [`${srv.name}:${srv.port}`];
+  for (const s of await listServers(gameDir).catch(() => [])) {
+    const [host, port] = s.ip.split(':');
+    if (Number(port) !== srv.port || host.toLowerCase() === address.toLowerCase()) continue;
+    if ([...(await ips(host))].some((x) => target.has(x))) out.push(s.ip);
+  }
+  return out;
+}
+
 // Какие моды добавились и пропали между двумя списками файлов сборки
 export function modChanges(before = [], after = []) {
   const mods = (l) => new Set(l.filter((p) => p.startsWith('mods/')).map((p) => p.slice(5)));
@@ -107,7 +126,7 @@ export async function syncPack(root, url, { signal, onProgress, server: fallback
   }
   const address = String(m.server?.address ?? fallback ?? '').trim();
   const server = address ? { name: String(m.server?.name || meta.name).slice(0, 60), ip: address } : null;
-  if (server) await pinServer(dir, server, inst.pack?.server).catch(() => {}); // повреждённый servers.dat не должен мешать игре
+  if (server) await pinServer(dir, server, inst.pack?.server, await serverAliases(dir, server.ip).catch(() => [])).catch(() => {}); // повреждённый servers.dat не должен мешать игре
   const options = m.options ? await applyOptions(dir, m.options, inst.pack?.options).catch(() => inst.pack?.options) : undefined;
   const files = m.files.map((f) => f.path);
   const changes = inst.pack ? modChanges(inst.pack.files, files) : { added: [], removed: [] };
