@@ -74,3 +74,14 @@ export async function removeServer(gameDir, ip) {
   const list = await listServers(gameDir);
   await saveServers(gameDir, list.filter((s) => s.ip !== ip));
 }
+
+// Сервер сборки всегда первым в списке. prevIp — адрес, который ставили в прошлый раз (панель могла его сменить).
+// Имя и значок, которые игра сохранила для записи, не теряются. -> true, если список изменился
+export async function pinServer(gameDir, { name, ip }, prevIp) {
+  const list = await listServers(gameDir);
+  const same = (s) => s.ip.toLowerCase() === ip.toLowerCase() || (prevIp && s.ip.toLowerCase() === prevIp.toLowerCase());
+  const old = list.find(same);
+  if (list[0] && list[0].ip.toLowerCase() === ip.toLowerCase() && list[0].name === name) return false;
+  await saveServers(gameDir, [{ name, ip, raw: old?.raw ?? {} }, ...list.filter((s) => !same(s))]);
+  return true;
+}

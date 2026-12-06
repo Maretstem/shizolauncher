@@ -160,6 +160,11 @@ export async function ensureJava(root, v, opts = {}, { force, count } = {}) {
       if (f.type === 'link') await fs.symlink(f.target, path.join(home, rel)).catch(() => {});
     }
   }
+  // Загрузка могла закончиться без самих файлов (оборванная сеть, антивирус) — тогда ещё раз с полной проверкой
+  if (!(await fs.access(bin).then(() => true, () => false))) {
+    if (!force) return ensureJava(root, v, opts, { force: true, count });
+    throw new Error(`Java (${component}) скачалась, но ${path.basename(bin)} нет на месте — возможно, его удалил антивирус. Добавь папку ${home} в исключения или укажи свою Java в настройках.`);
+  }
   await writeJson(marker, { version: entry.version.name });
   return bin;
 }

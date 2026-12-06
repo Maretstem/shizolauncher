@@ -1,11 +1,15 @@
 // Сборка сервера: pack.json на хостинге -> проверка версии -> докачка изменённых файлов -> удаление убранных.
 //
 // pack.json: { name, version, minecraft, loader: { type: "fabric", version }, changelog?,
+//              server?: { name, address } — всегда первым в списке серверов игры,
+//              options?: { "key_key.jump": "key.keyboard.space", … } — строки options.txt (бинды, настройки),
 //              files: [{ path, sha1, size, url?, overwrite? }] }
 // url по умолчанию — files/<path> рядом с pack.json. overwrite:false — качать только если файла нет (конфиги).
 import fs from 'node:fs/promises';
 import { createInstance, gameDir, getInstance, updateInstance } from './instances.js';
 import { downloadAll, fetchJson, httpsUrl, safeJoin } from './net.js';
+import { pinServer } from './worlds.js';
+import path from 'node:path';
 
 export const PACK_ID = 'shizostan';
 
@@ -44,7 +48,43 @@ export async function packStatus(root, url) {
   }
 }
 
-export async function syncPack(root, url, { signal, onProgress } = {}) {
+// Настройки игры из панели. Ставим значение, если у игрока его ещё нет или оно осталось тем, что ставили мы прошлый раз:
+// своё, изменённое игроком, не трогаем. applied — что ставили прошлый раз. -> что поставлено сейчас
+export async function applyOptions(dir, options, applied = {}) {
+  const file = path.join(dir, 'options.txt');
+  const text = await fs.readFile(file, 'utf8').catch(() => '');
+  const lines = text.split(/\r?\n/).filter((l) => l !== '');
+  const at = new Map(lines.map((l, i) => [l.slice(0, l.indexOf(':')), i]));
+  let changed = false;
+  const now = {};
+  for (const [key, raw] of Object.entries(options ?? {})) {
+    const value = String(raw);
+    if (!/^[\w.-]+$/.test(key) || /[\r\n]/.test(value)) continue;
+    now[key] = value;
+    const i = at.get(key);
+    const cur = i == null ? undefined : lines[i].slice(key.length + 1);
+    if (cur === value || (cur !== undefined && cur !== applied[key])) continue;
+    if (i == null) lines.push(`${key}:${value}`);
+    else lines[i] = `${key}:${value}`;
+    changed = true;
+  }
+  if (changed) {
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(file, lines.join('\n') + '\n');
+  }
+  return now;
+}
+
+// Какие моды добавились и пропали между двумя списками файлов сборки
+export function modChanges(before = [], after = []) {
+  const mods = (l) => new Set(l.filter((p) => p.startsWith('mods/')).map((p) => p.slice(5)));
+  const a = mods(before);
+  const b = mods(after);
+  return { added: [...b].filter((x) => !a.has(x)), removed: [...a].filter((x) => !b.has(x)) };
+}
+
+// server — адрес по умолчанию (из настроек лаунчера), если в pack.json его нет
+export async function syncPack(root, url, { signal, onProgress, server: fallback } = {}) {
   const m = await fetchPack(url);
   const meta = { name: m.name ?? 'SHIZOSTAN', mc: m.minecraft, loader: m.loader ?? null };
   const inst = (await getInstance(root, PACK_ID)) ?? (await createInstance(root, { id: PACK_ID, ...meta }));
@@ -65,5 +105,11 @@ export async function syncPack(root, url, { signal, onProgress } = {}) {
     await fs.rm(safeJoin(dir, old), { force: true });
     await fs.rm(safeJoin(dir, `${old}.disabled`), { force: true }); // убран из сборки — удаляем, даже если был выключен
   }
-  return { ...(await updateInstance(root, PACK_ID, { ...meta, pack: { version: m.version, files: m.files.map((f) => f.path) } })), restored };
+  const address = String(m.server?.address ?? fallback ?? '').trim();
+  const server = address ? { name: String(m.server?.name || meta.name).slice(0, 60), ip: address } : null;
+  if (server) await pinServer(dir, server, inst.pack?.server).catch(() => {}); // повреждённый servers.dat не должен мешать игре
+  const options = m.options ? await applyOptions(dir, m.options, inst.pack?.options).catch(() => inst.pack?.options) : undefined;
+  const files = m.files.map((f) => f.path);
+  const changes = inst.pack ? modChanges(inst.pack.files, files) : { added: [], removed: [] };
+  return { ...(await updateInstance(root, PACK_ID, { ...meta, pack: { version: m.version, files, server: server?.ip, options } })), restored, changes };
 }

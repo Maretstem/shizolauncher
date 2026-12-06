@@ -63,6 +63,7 @@ export async function ensureForge(root, mc, loader, { java, vanilla, signal, onP
   const installer = path.join(dir, 'installer.jar');
   await downloadAll([{ dest: installer, url: `${MAVEN[type]}/${coords}/${type}-${coords}-installer.jar`, keep: true }], step(`Установщик ${type}`));
 
+  if (!(await fs.access(java).then(() => true, () => false))) throw new Error(`Java для сборки ${type} не найдена: ${java}. Нажми «Проверить файлы» или укажи Java в настройках.`);
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-forge-'));
   try {
     await unzip(installer, tmp);

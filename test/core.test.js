@@ -990,3 +990,32 @@ test('Modrinth: план установки показывает недоста�
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('сборка: свой сервер первым, настройки игры без затирания своих, список изменений модов', async () => {
+  const fs = (await import('node:fs/promises')).default;
+  const os = (await import('node:os')).default;
+  const { applyOptions, modChanges } = await import('../src/main/core/pack.js');
+  const { addServer, listServers, pinServer } = await import('../src/main/core/worlds.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-pack-'));
+  try {
+    await addServer(dir, 'Друг', 'friend.example.com');
+    await addServer(dir, 'Старый', 'old.shizostan.fun');
+    assert.equal(await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }, 'old.shizostan.fun'), true);
+    assert.deepEqual((await listServers(dir)).map((s) => s.ip), ['play.shizostan.fun', 'friend.example.com']); // старый адрес заменён
+    assert.equal(await pinServer(dir, { name: 'SHIZOSTAN', ip: 'play.shizostan.fun' }), false); // уже на месте — файл не трогаем
+
+    let applied = await applyOptions(dir, { 'key_key.jump': 'key.keyboard.space', lang: 'ru_ru' });
+    await fs.writeFile(path.join(dir, 'options.txt'), (await fs.readFile(path.join(dir, 'options.txt'), 'utf8')).replace('lang:ru_ru', 'lang:en_us')); // игрок сменил язык сам
+    applied = await applyOptions(dir, { 'key_key.jump': 'key.keyboard.j', lang: 'uk_ua', 'bad key': 'x' }, applied);
+    const text = await fs.readFile(path.join(dir, 'options.txt'), 'utf8');
+    assert.match(text, /key_key\.jump:key\.keyboard\.j/); // панель сменила бинд, игрок его не трогал — обновили
+    assert.match(text, /lang:en_us/); // своё не трогаем
+    assert.doesNotMatch(text, /bad key/);
+    assert.deepEqual(applied, { 'key_key.jump': 'key.keyboard.j', lang: 'uk_ua' });
+
+    assert.deepEqual(modChanges(['mods/a.jar', 'mods/b.jar', 'config/x.json'], ['mods/b.jar', 'mods/c.jar']), { added: ['c.jar'], removed: ['a.jar'] });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+

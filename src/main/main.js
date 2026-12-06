@@ -11,7 +11,7 @@ import { authAgent, customLogin, ensureAuthlibInjector, elyLogin, freshAccount, 
 import * as instances from './core/instances.js';
 import { ensureLoader, install, launch, loaderVersions, versionList } from './core/minecraft.js';
 import * as modrinth from './core/modrinth.js';
-import { readJson, useFetch, writeJson } from './core/net.js';
+import { fetchJson, readJson, useFetch, writeJson } from './core/net.js';
 import { fetchPack, PACK_ID, packStatus, syncPack } from './core/pack.js';
 import { diffNews, fetchDevlog, wanted } from './core/devlog.js';
 import { loadSkin } from './core/skin.js';
@@ -35,7 +35,7 @@ app.setPath('userData', path.join(ROOT, 'electron'));
 useFetch((url, init) => net.fetch(url, init));
 
 const brand = JSON.parse(readFileSync(path.join(here, '../../launcher.config.json'), 'utf8'));
-const DEFAULTS = { memory: 4096, javaPath: '', jvmArgs: '', autoJoin: true, selected: null, current: PACK_ID, theme: 'sunset', accent: '', bgImage: '', bgBlur: 0, bgDim: 45, autoClean: true, bgUpdate: true, discordPresence: true, modCheck: true, autostart: false, closeToTray: false, notifications: true, notify: { launcher: true, pack: true, news: true, devlog: true }, onLaunch: 'keep', gameWidth: 0, gameHeight: 0, gameFullscreen: false, uiMode: 'modern', sortBy: 'played', collapsedGroups: [], showServerPack: true, autoUpdate: true, splash: true, liveBg: true, uiScale: 100, calm: false, minMemory: 512, autoJava: true, warnLowMemory: true, modWarn: true };
+const DEFAULTS = { memory: 4096, javaPath: '', jvmArgs: '', autoJoin: true, selected: null, current: PACK_ID, theme: 'sunset', accent: '', bgImage: '', bgBlur: 0, bgDim: 45, autoClean: true, bgUpdate: true, discordPresence: true, modCheck: true, autostart: false, closeToTray: false, notifications: true, notify: { launcher: true, pack: true, news: true, devlog: true }, onLaunch: 'keep', gameWidth: 0, gameHeight: 0, gameFullscreen: false, uiMode: 'modern', sortBy: 'played', collapsedGroups: [], showServerPack: true, autoUpdate: true, splash: true, liveBg: true, uiScale: 100, calm: false, minMemory: 512, autoJava: true, warnLowMemory: true, modWarn: true, style: '' };
 const HOSTS = { 'Серверы Minecraft': 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', Fabric: 'https://meta.fabricmc.net/v2/versions/loader', Modrinth: 'https://api.modrinth.com/v2/tag/loader', 'Ely.by': 'https://authserver.ely.by/' };
 // Картинки с диска (скриншоты, свой фон) окно получает только через эту схему — прямого доступа к файлам у него нет
 protocol.registerSchemesAsPrivileged([{ scheme: 'shizo', privileges: { standard: true, secure: true } }]);
@@ -64,7 +64,7 @@ async function updatePack(opts) {
     opts.onProgress?.({ label: 'Сохраняю миры и настройки', files: 0, totalFiles: 1, bytes: 0, totalBytes: 0 });
     await makeBackup(ROOT, PACK_ID, `перед обновлением сборки до ${status.latest}`);
   }
-  return syncPack(ROOT, cfg.packUrl, opts);
+  return syncPack(ROOT, cfg.packUrl, { ...opts, server: cfg.serverAddress });
 }
 let settings = {};
 let accounts = [];
@@ -188,6 +188,13 @@ async function job(id, fn) {
     send('progress', { id, done: true });
   }
 }
+
+// Стили лаунчера, которые докачиваются отдельно: themes/index.json рядом с pack.json сборки
+const stylesBase = () => new URL('themes/', config().packUrl || 'https://maretstem.github.io/shizo-mods/pack.json').href;
+const styleFile = (id) => {
+  if (!/^[\w-]{1,40}$/.test(id)) throw new Error('Неверный стиль');
+  return path.join(ROOT, 'themes', `${id}.css`);
+};
 
 const handlers = {
   async state() {
@@ -374,6 +381,24 @@ const handlers = {
 
   // --- сборка сервера ---
   packStatus: () => packStatus(ROOT, config().packUrl),
+
+  // --- стили, которые докачиваются отдельно ---
+  async styles() {
+    const index = await fetchJson(new URL('index.json', stylesBase()).href, { cache: 'no-store' }).catch(() => ({ styles: [] }));
+    const list = Array.isArray(index.styles) ? index.styles.filter((x) => /^[\w-]{1,40}$/.test(x.id)) : [];
+    return Promise.all(list.map(async (x) => ({ id: x.id, name: String(x.name ?? x.id), description: String(x.description ?? ''), preview: x.preview ? new URL(x.preview, stylesBase()).href : '', installed: await fs.access(styleFile(x.id)).then(() => true, () => false) })));
+  },
+  async installStyle(id) {
+    const res = await fetch(new URL(`${id}.css`, stylesBase()).href, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Стиль не скачался: ${res.status}`);
+    await fs.mkdir(path.join(ROOT, 'themes'), { recursive: true });
+    await fs.writeFile(styleFile(id), await res.text());
+    await saveSettings({ style: id });
+  },
+  async removeStyle(id) {
+    await fs.rm(styleFile(id), { force: true });
+    if (config().style === id) await saveSettings({ style: '' });
+  },
   // Один повтор: единичный сбой сети не должен рисовать «сервер не отвечает»
   ping: () => ping(config().serverAddress).catch(() => ping(config().serverAddress)),
 
@@ -396,7 +421,11 @@ const handlers = {
 
       if (id === PACK_ID && cfg.packUrl) {
         try {
-          await updatePack(opts);
+          const { changes } = await updatePack(opts);
+          if (changes?.added.length) log(`[лаунчер] Новые моды сборки: ${changes.added.join(', ')}
+`);
+          if (changes?.removed.length) log(`[лаунчер] Убраны из сборки: ${changes.removed.join(', ')}
+`);
         } catch (e) {
           // Без сети играем на уже установленной сборке
           if (opts.signal.aborted || !(await instances.getInstance(ROOT, id))?.pack) throw e;
@@ -702,7 +731,9 @@ app.on('second-instance', (_e, argv) => {
   if (id) send('navigate', { launch: id });
 });
 app.on('window-all-closed', () => app.quit());
-app.on('before-quit', () => (quitting = true));
+app.on('before-quit', () => {
+  quitting = true;
+});
 
 app.whenReady().then(async () => {
   settings = await readJson(settingsFile, {});
@@ -735,6 +766,7 @@ app.whenReady().then(async () => {
         url.hostname === 'shot' ? instances.screenshotFile(ROOT, parts[0], parts[1])
         : url.hostname === 'icon' ? instances.iconFile(ROOT, parts[0], parts[1])
         : url.hostname === 'world' ? path.join(worldDir(instances.gameDir(ROOT, parts[0]), parts[1]), 'icon.png')
+        : url.hostname === 'style' && /^[\w-]{1,40}\.css$/.test(parts[0]) ? path.join(ROOT, 'themes', parts[0])
         : url.hostname === 'bg' && /^background\.(png|jpe?g|webp|gif|mp4|webm)$/.test(parts[0]) ? path.join(ROOT, parts[0])
         : null;
       if (!file) throw new Error('нет такого ресурса');
