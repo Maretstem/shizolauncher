@@ -201,32 +201,6 @@ function applyStyle() {
   $('#sky').classList.add('custom');
   document.body.classList.toggle('calm', !!c.calm);
   document.body.classList.toggle('classic', c.uiMode === 'classic');
-  // Стиль, скачанный отдельно (как TLauncher, старый лаунчер и т.п.) — поверх темы
-  let link = document.getElementById('extstyle');
-  const href = /^[\w-]{1,40}$/.test(c.style ?? '') ? `shizo://style/${c.style}.css` : '';
-  if (!href) link?.remove();
-  else if (link?.getAttribute('href') !== href) {
-    link?.remove();
-    link = h('link', { id: 'extstyle', rel: 'stylesheet', href });
-    document.head.append(link);
-  }
-  document.body.dataset.style = href ? c.style : '';
-}
-
-// Стили лаунчера, которые докачиваются отдельно
-function stylesBlock(cfg, restyle) {
-  const box = h('div.rows', {}, h('div.empty', {}, 'Загружаю список стилей…'));
-  call('styles').then((list) => fill(box,
-    !list.length && h('div.empty', {}, 'Стилей пока нет — админы добавят.'),
-    h('div.row', {}, h('div.body', {}, h('b', {}, 'Обычный ShizoLauncher'), h('span', {}, 'Встроенный вид, ничего качать не нужно')), !cfg.style ? h('span.chip.hot', {}, icon('check', 14), 'Включён') : h('button.btn', { onclick: () => restyle({ style: '' }) }, 'Включить')),
-    list.map((x) => h('div.row', {},
-      x.preview ? h('img.pic.style-prev', { src: x.preview, alt: '', loading: 'lazy' }) : h('div.tile.pic-tile', {}, x.name[0]),
-      h('div.body', {}, h('b', {}, x.name), h('span.wrap', {}, x.description)),
-      cfg.style === x.id ? h('span.chip.hot', {}, icon('check', 14), 'Включён')
-        : h('button.btn', { onclick: () => act(async () => { if (x.installed) await call('setSettings', { style: x.id }); else await call('installStyle', x.id); toast(`Стиль «${x.name}» включён`); await refresh(); }) }, x.installed ? 'Включить' : 'Скачать'),
-      x.installed && h('button.ghost-btn', { title: 'Удалить стиль', onclick: () => act(async () => { await call('removeStyle', x.id); await refresh(); }) }, icon('trash')),
-    ))), (e) => fill(box, h('div.empty', {}, `Не удалось загрузить стили: ${e.message}`)));
-  return box;
 }
 
 async function refresh() {
@@ -1713,9 +1687,6 @@ function viewSettings() {
         h('label.field', {}, 'Масштаб интерфейса', h('select', { onchange: (e) => set({ uiScale: Number(e.target.value) }) }, option({ 80: '80 %', 90: '90 %', 100: '100 % — обычный', 110: '110 %', 125: '125 %', 150: '150 %' }, String(cfg.uiScale ?? 100)))),
         h('label.field', {}, 'Фон', h('select', { onchange: (e) => restyle({ liveBg: e.target.value === 'live' }) }, option({ live: 'Живой фон SHIZOSTAN', still: 'Неподвижный кадр — меньше нагрузки' }, cfg.liveBg === false ? 'still' : 'live'))),
       ),
-      h('h3', {}, 'Стили лаунчера'),
-      h('p.muted', {}, 'Другой внешний вид целиком: в духе TLauncher, старого лаунчера Minecraft и других. Каждый стиль качается отдельно, весит пару килобайт.'),
-      stylesBlock(cfg, restyle),
       h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.calm, onchange: (e) => restyle({ calm: e.target.checked }) }), 'Спокойный режим: без анимаций и живого фона — для слабых ПК'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.showServerPack !== false, onchange: (e) => restyle({ showServerPack: e.target.checked }) }), `Показывать сборку сервера ${cfg.serverName} в списке`),
       h('div.themes', {}, Object.entries(THEMES).map(([id, label]) => h(`button.theme.t-${id}${cfg.theme === id ? '.on' : ''}`, { 'aria-pressed': String(cfg.theme === id), onclick: () => restyle({ theme: id }) }, h('i'), label))),

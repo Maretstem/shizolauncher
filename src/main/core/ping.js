@@ -27,9 +27,10 @@ function readVarint(buf, at) {
 
 const text = (c) => (typeof c === 'string' ? c : (c?.text ?? '') + (c?.extra ?? []).map(text).join('')).replace(/§./g, '');
 
+// explicit — порт написан в адресе. Без него игра сама находит порт по SRV-записи домена (как play.shizostan.fun)
 export function parseAddress(address) {
   const [host, port] = String(address).trim().split(':');
-  return { host, port: Number(port) || 25565 };
+  return { host, port: Number(port) || 25565, explicit: !!Number(port) };
 }
 
 export async function ping(address, timeout = 4000) {

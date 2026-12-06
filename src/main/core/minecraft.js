@@ -1,5 +1,6 @@
 // Установка и запуск Minecraft: метаданные Mojang, Fabric/Quilt, библиотеки, ресурсы, Java, аргументы.
 import { spawn } from 'node:child_process';
+import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensureForge, forgeVersions, isForge } from './forge.js';
@@ -201,6 +202,11 @@ export async function launch({ root, versionId, gameDir, account, memory = 4096,
 
   const assetsRoot = path.join(root, 'assets');
   const quickPlay = !!server && JSON.stringify(v.arguments?.game ?? '').includes('quickPlayMultiplayer');
+  // Старые версии (--server/--port) не смотрят SRV-запись домена — находим настоящий адрес и порт сами
+  if (server && !server.explicit && !quickPlay) {
+    const [srv] = await dns.resolveSrv(`_minecraft._tcp.${server.host}`).catch(() => []);
+    if (srv) server = { host: srv.name, port: srv.port, explicit: true };
+  }
   const vars = {
     auth_player_name: account.name,
     auth_uuid: account.uuid,
@@ -224,7 +230,7 @@ export async function launch({ root, versionId, gameDir, account, memory = 4096,
     launcher_version: '1.2.0',
     resolution_width: String(width || ''),
     resolution_height: String(height || ''),
-    quickPlayMultiplayer: server ? `${server.host}:${server.port}` : '',
+    quickPlayMultiplayer: server ? (server.explicit ? `${server.host}:${server.port}` : server.host) : '', // без порта игра сама прочтёт SRV-запись
   };
   const args = buildArgs(v, vars, {
     features: { has_custom_resolution: !!(width && height), is_quick_play_multiplayer: quickPlay },

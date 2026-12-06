@@ -96,8 +96,8 @@ test('mrpack: загрузчик', () => {
 });
 
 test('пинг сервера', async () => {
-  assert.deepEqual(parseAddress('mc.ru'), { host: 'mc.ru', port: 25565 });
-  assert.deepEqual(parseAddress('mc.ru:1234'), { host: 'mc.ru', port: 1234 });
+  assert.deepEqual(parseAddress('mc.ru'), { host: 'mc.ru', port: 25565, explicit: false });
+  assert.deepEqual(parseAddress('mc.ru:1234'), { host: 'mc.ru', port: 1234, explicit: true });
   const json = Buffer.from(JSON.stringify({ players: { online: 7, max: 50 }, version: { name: '1.21.11' }, description: { text: '§dSHIZO', extra: [{ text: 'STAN' }] } }));
   const payload = Buffer.concat([Buffer.from([0x00, json.length]), json]); // id пакета + длина строки (json < 128 байт)
   const server = net.createServer((s) => s.once('data', () => s.write(Buffer.concat([Buffer.from([payload.length]), payload]))));
