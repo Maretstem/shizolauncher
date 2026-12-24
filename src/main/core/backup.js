@@ -10,6 +10,19 @@ const KEEP = 5;
 const dirOf = (root, id) => path.join(root, 'backups', path.basename(id));
 const exists = (p) => fs.access(p).then(() => true, () => false);
 
+export async function removeBackup(root, id, name, discard) {
+  gameDir(root, id);
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z$/.test(name ?? '')) throw new Error('Некорректная копия');
+  const base = path.join(root, 'backups');
+  const folder = path.join(base, id, name);
+  const actual = await fs.realpath(folder);
+  const expected = path.join(await fs.realpath(base), id, name);
+  if (actual !== expected || !(await fs.stat(folder)).isDirectory() || !(await exists(path.join(folder, 'meta.json')))) {
+    throw new Error('Резервная копия не найдена');
+  }
+  await discard(actual);
+}
+
 export async function makeBackup(root, id, label, now = Date.now()) {
   const src = gameDir(root, id);
   const items = [];

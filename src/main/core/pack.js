@@ -104,32 +104,35 @@ export function modChanges(before = [], after = []) {
 }
 
 // server — адрес по умолчанию (из настроек лаунчера), если в pack.json его нет
-export async function syncPack(root, url, { signal, onProgress, server: fallback } = {}) {
+export async function syncPack(root, url, { signal, onProgress, server: fallback, plan } = {}) {
   const m = await fetchPack(url);
   const meta = { name: m.name ?? 'SHIZOSTAN', mc: m.minecraft, loader: m.loader ?? null };
   const inst = (await getInstance(root, PACK_ID)) ?? (await createInstance(root, { id: PACK_ID, ...meta }));
   const dir = gameDir(root, PACK_ID);
   const exists = (f) => fs.access(f).then(() => true, () => false);
-  const tasks = [];
-  for (const t of packTasks(m, url, dir)) {
-    const off = `${t.dest}.disabled`;
-    if (!(await exists(off))) tasks.push(t);
-    else if (await exists(t.dest)) {
-      // Старые версии лаунчера докачивали выключенный мод заново — остались обе копии. Работает включённая, лишнюю убираем.
-      await fs.rm(off, { force: true });
-      tasks.push(t);
-    } else tasks.push({ ...t, dest: off }); // игрок выключил мод — обновляем, но оставляем выключенным
-  }
+  const manifestTasks = packTasks(m, url, dir);
+  const files = m.files.map((file) => file.path);
+  const local = await Promise.all(manifestTasks.map(async ({ dest }, index) => {
+    const disabled = await exists(`${dest}.disabled`);
+    return { path: files[index], disabled, enabled: disabled && await exists(dest) };
+  }));
+  const previous = inst.pack ? inst.pack.files ?? [] : null;
+  const { destinations, stale, changes } = (await plan?.({ previous, files: local })) ?? {
+    destinations: local.map(({ disabled, enabled }) => !disabled ? 'active' : enabled ? 'dedupe' : 'disabled'),
+    stale: staleFiles(previous ?? [], m),
+    changes: previous ? modChanges(previous, files) : { added: [], removed: [] },
+  };
+  const removed = stale.flatMap((old) => [safeJoin(dir, old), safeJoin(dir, `${old}.disabled`)]);
+  // Старый лаунчер мог оставить обе копии. Убираем лишнюю только после успешной загрузки.
+  const duplicates = manifestTasks.filter((_, n) => destinations[n] === 'dedupe');
+  const tasks = manifestTasks.map((task, n) => destinations[n] === 'disabled' ? { ...task, dest: `${task.dest}.disabled` } : task);
+  signal?.throwIfAborted();
   const restored = await downloadAll(tasks, { signal, onProgress: (p) => onProgress?.({ ...p, label: `Сборка ${m.version}` }) });
-  for (const old of staleFiles(inst.pack?.files, m)) {
-    await fs.rm(safeJoin(dir, old), { force: true });
-    await fs.rm(safeJoin(dir, `${old}.disabled`), { force: true }); // убран из сборки — удаляем, даже если был выключен
-  }
+  signal?.throwIfAborted();
+  for (const file of [...removed, ...duplicates.map(({ dest }) => `${dest}.disabled`)]) await fs.rm(file, { force: true });
   const address = String(m.server?.address ?? fallback ?? '').trim();
   const server = address ? { name: String(m.server?.name || meta.name).slice(0, 60), ip: address } : null;
   if (server) await pinServer(dir, server, inst.pack?.server, await serverAliases(dir, server.ip).catch(() => [])).catch(() => {}); // повреждённый servers.dat не должен мешать игре
   const options = m.options ? await applyOptions(dir, m.options, inst.pack?.options).catch(() => inst.pack?.options) : undefined;
-  const files = m.files.map((f) => f.path);
-  const changes = inst.pack ? modChanges(inst.pack.files, files) : { added: [], removed: [] };
   return { ...(await updateInstance(root, PACK_ID, { ...meta, pack: { version: m.version, files, server: server?.ip, options } })), restored, changes };
 }

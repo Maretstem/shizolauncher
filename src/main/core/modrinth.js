@@ -43,7 +43,7 @@ export async function installProject(root, instanceId, projectId, type = 'mod', 
   const dest = safeJoin(path.join(gameDir(root, instanceId), FOLDER[type]), path.basename(file.filename));
   await downloadAll([{ dest, url: file.url, sha1: file.hashes.sha1, size: file.size }], opts);
   const done = [file.filename];
-  for (const dep of version.dependencies ?? []) {
+  for (const dep of opts.deps === false ? [] : version.dependencies ?? []) {
     if (dep.dependency_type === 'required' && dep.project_id) done.push(...(await installProject(root, instanceId, dep.project_id, 'mod', opts, seen)));
   }
   return done;
@@ -74,7 +74,7 @@ export async function installMany(root, instanceId, items, opts = {}) {
         const extra = await ensureShaderLoader(root, instanceId, opts);
         if (extra && !out.extra.includes(extra)) out.extra.push(extra);
       }
-      await installProject(root, instanceId, it.projectId, it.type, { signal: opts.signal }, seen);
+      await installProject(root, instanceId, it.projectId, it.type, { signal: opts.signal, deps: opts.deps }, seen);
       out.done.push(it.title ?? it.projectId);
     } catch (e) {
       if (opts.signal?.aborted) throw e;
@@ -98,23 +98,23 @@ export async function findProjectByModId(modId, mc, loader, api = API) {
 
 // Опознаёт моды экземпляра по хешу файла (не важно, кто их положил) и узнаёт, есть ли версии новее.
 // -> [{ file, enabled, size, projectId?, title?, update?: { version, filename, url, sha1, size } }]
-export async function contentInfo(root, instanceId, api = API) {
+export async function contentInfo(root, instanceId, api = API, kind = 'mods') {
   const inst = await getInstance(root, instanceId);
   if (!inst) throw new Error('Экземпляр не найден');
-  const dir = path.join(gameDir(root, instanceId), 'mods');
-  const files = await listContent(root, instanceId, 'mods');
-  for (const f of files) f.sha1 = await sha1File(path.join(dir, f.file));
-  const hashes = files.map((f) => f.sha1);
-  if (!hashes.length) return [];
+  const dir = path.join(gameDir(root, instanceId), kind);
+  const files = await listContent(root, instanceId, kind);
+  for (const f of files) f.sha1 = await sha1File(path.join(dir, f.file)).catch(() => null); // папка-ресурспак хеша не имеет
+  const hashes = files.map((f) => f.sha1).filter(Boolean);
+  if (!hashes.length) return files.map(({ sha1, ...f }) => f);
   const known = await postJson(`${api}/version_files`, { hashes, algorithm: 'sha1' });
-  const latest = inst.loader?.type
+  const latest = kind === 'mods' && inst.loader?.type
     ? await postJson(`${api}/version_files/update`, { hashes, algorithm: 'sha1', loaders: [inst.loader.type], game_versions: [inst.mc] }).catch(() => ({}))
     : {};
   const ids = [...new Set(Object.values(known).map((v) => v.project_id))];
   const projects = ids.length ? await fetchJson(`${api}/projects?ids=${q(ids)}`).catch(() => []) : [];
   const byId = new Map(projects.map((p) => [p.id, p]));
   for (const f of files) {
-    if (!byId.get(known[f.sha1]?.project_id)?.icon_url) f.jarIcon = modIcon(await fs.readFile(path.join(dir, f.file)).catch(() => Buffer.alloc(0)));
+    if (kind === 'mods' && !byId.get(known[f.sha1]?.project_id)?.icon_url) f.jarIcon = modIcon(await fs.readFile(path.join(dir, f.file)).catch(() => Buffer.alloc(0)));
   }
   return files.map((f) => {
     const cur = known[f.sha1];
@@ -239,4 +239,32 @@ export async function planInstall(root, instanceId, projectId, type = 'mod', api
   const projects = await fetchJson(`${api}/projects?ids=${q([projectId, ...deps])}`).catch(() => []);
   const title = (id) => projects.find((p) => p.id === id)?.title ?? id;
   return { title: title(projectId), version: first.version_number, deps: deps.map((id) => ({ projectId: id, title: title(id) })) };
+}
+
+// Страница проекта для окна «Подробнее»: описание (Markdown), галерея, ссылки, автор
+export async function projectDetails(projectId, api = API) {
+  const id = encodeURIComponent(String(projectId));
+  const [p, members] = await Promise.all([fetchJson(`${api}/project/${id}`), fetchJson(`${api}/project/${id}/members`).catch(() => [])]);
+  const owner = members.find((m) => m.role === 'Owner') ?? members[0];
+  return {
+    id: p.id,
+    slug: p.slug,
+    type: p.project_type,
+    title: p.title,
+    description: p.description,
+    body: String(p.body ?? '').slice(0, 60000),
+    icon: p.icon_url,
+    downloads: p.downloads,
+    followers: p.followers,
+    categories: p.categories ?? [],
+    loaders: p.loaders ?? [],
+    gameVersions: (p.game_versions ?? []).slice(-6),
+    license: p.license?.name || p.license?.id || '',
+    updated: p.updated,
+    author: owner?.user?.username ?? '',
+    client: p.client_side,
+    server: p.server_side,
+    gallery: (p.gallery ?? []).sort((a, b) => (b.featured ? 1 : 0) - (a.featured ? 1 : 0)).slice(0, 12).map((g) => ({ url: g.url, title: g.title ?? '' })),
+    links: { page: `https://modrinth.com/${p.project_type}/${p.slug}`, source: p.source_url, issues: p.issues_url, wiki: p.wiki_url, discord: p.discord_url },
+  };
 }

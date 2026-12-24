@@ -13,7 +13,6 @@ export function skinFromProfile(profile) {
 
 export async function skinSource(acc) {
   const uuid = String(acc.uuid ?? '').replace(/-/g, '');
-  if (acc.type === 'microsoft') return skinFromProfile(await fetchJson(`https://sessionserver.mojang.com/session/minecraft/profile/${uuid}`));
   if (acc.type === 'custom') return skinFromProfile(await fetchJson(`${acc.server.replace(/\/$/, '')}/sessionserver/session/minecraft/profile/${uuid}`));
   // Ely.by и офлайн: скин по нику на Ely.by — так его увидят и на серверах с SkinsRestorer
   const t = await fetchJson(`https://skinsystem.ely.by/textures/${encodeURIComponent(acc.name)}`);

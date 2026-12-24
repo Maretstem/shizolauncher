@@ -3,12 +3,13 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { readJson, writeJson } from './net.js';
+import { location } from './locations.js';
 
 export const CONTENT_KINDS = ['mods', 'resourcepacks', 'shaderpacks'];
 
 function dirOf(root, id) {
   if (!/^[a-z0-9-]{1,64}$/.test(id ?? '')) throw new Error('Некорректный id экземпляра');
-  return path.join(root, 'instances', id);
+  return path.join(location(root, 'instances'), id);
 }
 export const gameDir = (root, id) => path.join(dirOf(root, id), '.minecraft');
 const metaFile = (root, id) => path.join(dirOf(root, id), 'instance.json');
@@ -16,7 +17,7 @@ const metaFile = (root, id) => path.join(dirOf(root, id), 'instance.json');
 export const getInstance = (root, id) => readJson(metaFile(root, id));
 
 export async function listInstances(root) {
-  const ids = await fs.readdir(path.join(root, 'instances')).catch(() => []);
+  const ids = await fs.readdir(location(root, 'instances')).catch(() => []);
   const all = await Promise.all(ids.map((id) => getInstance(root, id).catch(() => null)));
   return all.filter(Boolean).sort((a, b) => (b.lastPlayed ?? b.created) - (a.lastPlayed ?? a.created));
 }
@@ -40,14 +41,19 @@ export async function updateInstance(root, id, patch) {
   return next;
 }
 
-export const removeInstance = (root, id) => fs.rm(dirOf(root, id), { recursive: true, force: true });
+export async function removeInstance(root, id) {
+  const instance = await getInstance(root, id);
+  if (instance?.id !== id) throw new Error('Экземпляр не найден');
+  await fs.rm(dirOf(root, id), { recursive: true, force: true });
+}
 
 function contentDir(root, id, kind) {
   if (!CONTENT_KINDS.includes(kind)) throw new Error('Неизвестный тип содержимого');
   return path.join(gameDir(root, id), kind);
 }
 function contentFile(root, id, kind, file) {
-  if (typeof file !== 'string' || path.basename(file) !== file) throw new Error('Некорректное имя файла');
+  if (typeof file !== 'string' || !file || file === '.' || file === '..' || path.basename(file) !== file ||
+      (process.platform === 'win32' && /[:]|[. ]$/.test(file))) throw new Error('Некорректное имя файла');
   return path.join(contentDir(root, id, kind), file);
 }
 

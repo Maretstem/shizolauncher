@@ -1,16 +1,133 @@
 import assert from 'node:assert/strict';
+import { execFile, execFileSync } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import { offlineAccount, offlineUuid } from '../src/main/core/auth.js';
-import { allowed, buildArgs, libraryFiles, mavenPath, mergeVersion } from '../src/main/core/minecraft.js';
+import { OS, allowed, buildArgs, libraryFiles, mavenPath, mergeVersion, splitCommand } from '../src/main/core/minecraft.js';
 import { mrpackLoader } from '../src/main/core/modrinth.js';
-import { httpsUrl, safeJoin } from '../src/main/core/net.js';
+import { downloadAll, httpsUrl, safeJoin, useDownloadPlan, zipFiles } from '../src/main/core/net.js';
 import { packTasks, staleFiles } from '../src/main/core/pack.js';
 import { parseAddress, ping } from '../src/main/core/ping.js';
+import { gameEnvironment, proxyConfig } from '../src/main/core/settings.js';
+import { migrateAppearance } from '../src/main/core/themes.js';
+import { worldDir } from '../src/main/core/worlds.js';
+import { compareVersions } from '../src/main/core/update.js';
+import { curseForgeManifest } from '../src/main/core/curseforge.js';
 
 const win = { name: 'windows', arch: 'x64' };
 const mac = { name: 'osx', arch: 'arm64' };
+const packPlan = process.env.SHIZO_TEST_RUST
+  ? (input) => JSON.parse(execFileSync(process.env.SHIZO_TEST_RUST, ['pack-plan'], { input: JSON.stringify(input), encoding: 'utf8' }))
+  : undefined;
+
+test('настройки запуска, прокси и перенос старого оформления', () => {
+  assert.deepEqual(splitCommand('run "-Dpath=C:\\My Games" ""'), ['run', '-Dpath=C:\\My Games', '']);
+  assert.deepEqual({ ...gameEnvironment('A=some value\nB=one=two') }, { A: 'some value', B: 'one=two' });
+  assert.throws(() => gameEnvironment('bad name=value'), /ИМЯ/);
+  assert.equal(proxyConfig({ proxyMode: 'socks5', proxyHost: '::1', proxyPort: 1080 }).proxyRules, 'socks5://[::1]:1080');
+  assert.throws(() => proxyConfig({ proxyMode: 'http', proxyHost: 'https://example.com', proxyPort: 80 }), /адрес/);
+  const saved = { layoutTheme: { id: 'workbench', palette: 'mono', accent: '#508ade' } };
+  assert.equal(migrateAppearance(saved), true);
+  assert.deepEqual(saved, { uiMode: 'classic', theme: 'mono', accent: '#508ade' });
+  assert.equal(migrateAppearance(saved), false);
+  const violet = { layoutTheme: { id: 'violet-hub', palette: 'night', accent: '#83a3ff' }, accent: '#43ac84' };
+  assert.equal(migrateAppearance(violet), true);
+  assert.deepEqual(violet, { uiMode: 'modern', theme: 'night', accent: '#43ac84' });
+  const invalid = { layoutTheme: { id: 'violet-hub', palette: 'unsupported', accent: 'invalid' }, theme: 'sunset' };
+  migrateAppearance(invalid);
+  assert.deepEqual(invalid, { uiMode: 'modern', theme: 'sunset' });
+  assert.equal(compareVersions('1.10.0-beta.1', '1.9.4'), 1);
+  assert.equal(compareVersions('1.10.0-beta.1', '1.10.0'), -1);
+  assert.equal(compareVersions('1.10.0-beta.10', '1.10.0-beta.2'), 1);
+});
+
+test('путь мира остаётся внутри saves', () => {
+  const dir = path.resolve('game');
+  assert.equal(worldDir(dir, 'Мой мир'), path.join(dir, 'saves', 'Мой мир'));
+  for (const folder of ['.', '..', '../world', '']) {
+    assert.throws(() => worldDir(dir, folder), /Некорректная папка/);
+  }
+});
+
+test('выбранные папки находят сборки и Java без переноса старых файлов', async () => {
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const { setLocations } = await import('../src/main/core/locations.js');
+  const { createInstance, listInstances } = await import('../src/main/core/instances.js');
+  const { findJavas } = await import('../src/main/core/java.js');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-locations-'));
+  try {
+    await createInstance(root, { id: 'old', name: 'Old', mc: '1.21' });
+    const instances = path.join(root, 'Другие сборки');
+    const runtimes = path.join(root, 'Моя Java');
+    setLocations(root, { instances, runtimes });
+    assert.deepEqual(await listInstances(root), []);
+    await createInstance(root, { id: 'new', name: 'New', mc: '1.21' });
+    assert.deepEqual((await listInstances(root)).map((item) => item.id), ['new']);
+    const java = path.join(runtimes, 'jre', 'bin', process.platform === 'win32' ? 'javaw.exe' : 'java');
+    await fs.mkdir(path.dirname(java), { recursive: true });
+    await fs.writeFile(java, '');
+    await fs.writeFile(path.join(runtimes, 'jre', 'release'), 'JAVA_VERSION="21.0.4"\nOS_ARCH="amd64"\n');
+    const native = process.env.SHIZO_TEST_RUST ? (input) => JSON.parse(execFileSync(process.env.SHIZO_TEST_RUST, ['java-scan'], { input: JSON.stringify(input), encoding: 'utf8' })) : undefined;
+    const runtime = (await findJavas(root, {}, native)).find((candidate) => candidate.path === java);
+    assert.equal(runtime.major, 21);
+    assert.equal(runtime.architecture, 'amd64');
+    setLocations(root, {});
+    assert.deepEqual((await listInstances(root)).map((item) => item.id), ['old']);
+  } finally {
+    setLocations(root, {});
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Rust-план загрузки сохраняет настройки и не пропускает проверку хеша', { skip: !process.env.SHIZO_TEST_RUST }, async () => {
+  const fs = await import('node:fs/promises');
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const { createHash } = await import('node:crypto');
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-download-plan-'));
+  let requests = 0;
+  const server = http.createServer((_req, res) => { requests++; res.end('new'); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/file`;
+  const sha1 = createHash('sha1').update('new').digest('hex');
+  useDownloadPlan((tasks) => JSON.parse(execFileSync(process.env.SHIZO_TEST_RUST, ['download-plan'], { input: JSON.stringify(tasks), encoding: 'utf8' })));
+  try {
+    const tasks = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+      const dest = path.join(root, String(i));
+      await fs.writeFile(dest, i < 2 ? 'old' : 'new');
+      return { dest, url, sha1, size: 3, keep: i === 0 };
+    }));
+    assert.equal(await downloadAll(tasks), 1);
+    assert.equal(requests, 1);
+    assert.equal(await fs.readFile(tasks[0].dest, 'utf8'), 'old');
+    assert.equal(await fs.readFile(tasks[1].dest, 'utf8'), 'new');
+  } finally {
+    useDownloadPlan(undefined);
+    server.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('аргументы Minecraft из Rust совпадают с JavaScript у старых и новых профилей', { skip: !process.env.SHIZO_TEST_RUST }, () => {
+  const vars = { name: 'Two Words', natives_directory: 'C:/Mine Craft/natives', classpath: 'libs.jar' };
+  const os = OS;
+  const profiles = [
+    { mainClass: 'game.Main', minecraftArguments: '--name ${name} --unknown ${missing}' },
+    { mainClass: 'game.Main', arguments: {
+      jvm: ['-Dname=${name}', { rules: [{ action: 'allow', os }], value: ['-Dgfx=win', 'literal'] }],
+      game: [{ rules: [{ action: 'allow', features: { resolution: true } }], value: ['--resolution', 'large'] }, '--user=${name}'],
+    } },
+  ];
+  for (const profile of profiles) {
+    const options = { features: { resolution: true }, jvmExtra: ['-Xmx2G'], gameExtra: ['--fullscreen'] };
+    const native = JSON.parse(execFileSync(process.env.SHIZO_TEST_RUST, ['minecraft-args'], {
+      input: JSON.stringify({ profile, vars, os, ...options }), encoding: 'utf8',
+    }));
+    assert.deepEqual(native, buildArgs(profile, vars, options));
+  }
+});
 
 test('правила Mojang', () => {
   assert.equal(allowed(undefined), true);
@@ -24,23 +141,6 @@ test('правила Mojang', () => {
 test('maven-пути', () => {
   assert.equal(mavenPath('net.fabricmc:fabric-loader:0.16.9'), 'net/fabricmc/fabric-loader/0.16.9/fabric-loader-0.16.9.jar');
   assert.equal(mavenPath('org.lwjgl:lwjgl:3.3.3:natives-windows'), 'org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar');
-});
-
-test('Microsoft: понятные ошибки вместо кодов AADSTS', async () => {
-  const { msError, msAuthRequest, msRedirectCode, MS_REDIRECT } = await import('../src/main/core/auth.js');
-  const { createHash } = await import('node:crypto');
-  assert.match(msError({ body: { error_description: 'AADSTS7000218: The request body must contain client_assertion. Trace ID: x' } }).message, /Allow public client flows/);
-  assert.match(msError({ body: { error_description: 'AADSTS700038: 123 is not a valid application identifier.' } }).message, /Application \(client\) ID/);
-  assert.equal(msError({ body: { error_description: 'Something else. Trace ID: 1' } }).message, 'Microsoft: Something else.');
-  assert.throws(() => msAuthRequest(''), /ещё не подключён/);
-  const req = msAuthRequest('my-client');
-  const q = new URL(req.url).searchParams;
-  assert.deepEqual([q.get('client_id'), q.get('redirect_uri'), q.get('code_challenge_method'), q.get('state')], ['my-client', MS_REDIRECT, 'S256', req.state]);
-  assert.equal(q.get('code_challenge'), createHash('sha256').update(req.verifier).digest('base64url'));
-  assert.equal(msRedirectCode('https://login.live.com/ppsecure/post.srf', req.state), null); // вход ещё идёт
-  assert.equal(msRedirectCode(`${MS_REDIRECT}?code=abc&state=${req.state}`, req.state), 'abc');
-  assert.throws(() => msRedirectCode(`${MS_REDIRECT}?code=abc&state=чужой`, req.state), /не прошёл проверку/);
-  assert.throws(() => msRedirectCode(`${MS_REDIRECT}?error=access_denied`, req.state), /Отменено/);
 });
 
 test('оффлайн-аккаунт: UUID как у ванильного сервера', () => {
@@ -98,15 +198,26 @@ test('mrpack: загрузчик', () => {
 test('пинг сервера', async () => {
   assert.deepEqual(parseAddress('mc.ru'), { host: 'mc.ru', port: 25565, explicit: false });
   assert.deepEqual(parseAddress('mc.ru:1234'), { host: 'mc.ru', port: 1234, explicit: true });
+  assert.deepEqual(parseAddress('[::1]:1234'), { host: '::1', port: 1234, explicit: true });
   const json = Buffer.from(JSON.stringify({ players: { online: 7, max: 50 }, version: { name: '1.21.11' }, description: { text: '§dSHIZO', extra: [{ text: 'STAN' }] } }));
   const payload = Buffer.concat([Buffer.from([0x00, json.length]), json]); // id пакета + длина строки (json < 128 байт)
   const server = net.createServer((s) => s.once('data', () => s.write(Buffer.concat([Buffer.from([payload.length]), payload]))));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
-    const r = await ping(`127.0.0.1:${server.address().port}`);
+    const address = `127.0.0.1:${server.address().port}`;
+    const r = await ping(address);
     assert.equal(r.online, 7);
     assert.equal(r.max, 50);
     assert.equal(r.motd, 'SHIZOSTAN');
+    if (process.env.SHIZO_TEST_RUST) {
+      const native = await ping(address, 4000, (host, port) => new Promise((resolve, reject) => {
+        execFile(process.env.SHIZO_TEST_RUST, ['minecraft-ping', host, String(port)], { timeout: 5000 }, (error, stdout) => {
+          if (error) reject(error);
+          else resolve(JSON.parse(stdout));
+        });
+      }));
+      assert.deepEqual({ ...native, latency: 0 }, { ...r, latency: 0 });
+    }
   } finally {
     server.close();
   }
@@ -132,7 +243,8 @@ test('сборка сервера: установка, обновление, у�
   try {
     publish('1.0', [file('mods/a.jar', 'A1'), file('mods/old.jar', 'OLD'), file('config/x.toml', 'default', { overwrite: false })]);
     assert.equal((await packStatus(root, url)).installed, null);
-    await syncPack(root, url);
+    const installed = await syncPack(root, url, { plan: packPlan });
+    assert.deepEqual(installed.changes, { added: [], removed: [] });
     assert.equal(await read('mods/a.jar'), 'A1');
     assert.deepEqual(await packStatus(root, url).then((s) => [s.installed, s.updateAvailable]), ['1.0', false]);
 
@@ -141,7 +253,8 @@ test('сборка сервера: установка, обновление, у�
     await fs.writeFile(path.join(dir, 'mods/a.jar'), 'испорчен');
     publish('1.1', [file('mods/a.jar', 'A2'), file('config/x.toml', 'new default', { overwrite: false })]);
     assert.equal((await packStatus(root, url)).updateAvailable, true);
-    await syncPack(root, url);
+    const updated = await syncPack(root, url, { plan: packPlan });
+    assert.deepEqual(updated.changes, { added: [], removed: ['old.jar'] });
     assert.equal(await read('mods/a.jar'), 'A2'); // обновлён
     assert.equal(await read('mods/old.jar'), null); // убран из сборки — удалён
     assert.equal(await read('mods/minimap.jar'), 'свой мод игрока'); // чужое не трогаем
@@ -149,7 +262,7 @@ test('сборка сервера: установка, обновление, у�
 
     served['/files/mods/a.jar'] = 'ПОДМЕНА';
     await fs.rm(path.join(dir, 'mods/a.jar'));
-    await assert.rejects(syncPack(root, url), /хеш/); // подменённый файл не принимается
+    await assert.rejects(syncPack(root, url, { plan: packPlan }), /хеш/); // подменённый файл не принимается
     assert.equal(await read('mods/a.jar'), null);
   } finally {
     server.close();
@@ -338,6 +451,7 @@ test('обновление лаунчера: сравнение версий, п
   let digest = `sha256:${createHash('sha256').update(exe).digest('hex')}`;
   const server = http.createServer((req, res) => {
     const base = `http://127.0.0.1:${server.address().port}`;
+    if (req.url === '/a/b/releases/latest/download/latest.yml') return res.end('version: 1.3.0\npath: Setup.exe\n');
     if (req.url === '/repos/a/b/releases/latest') return res.end(JSON.stringify({ tag_name: 'v1.3.0', body: 'что нового', assets: [{ name: 'notes.txt' }, { name: 'Setup.exe', size: exe.length, digest, browser_download_url: `${base}/Setup.exe` }] }));
     if (req.url === '/Setup.exe') return res.end(exe);
     res.writeHead(404).end('{}');
@@ -352,8 +466,11 @@ test('обновление лаунчера: сравнение версий, п
     const info = await checkUpdate('a/b', '1.2.0', api, api);
     assert.deepEqual([info.version, info.notes, info.size], ['1.3.0', 'что нового', exe.length]);
     assert.equal(await fs.readFile(await downloadUpdate(info, dir), 'utf8'), 'installer-bytes');
+    await assert.rejects(downloadUpdate({ ...info, sha256: undefined }, dir), /контрольная сумма/);
     await assert.rejects(downloadUpdate({ ...info, sha256: '0'.repeat(64) }, dir), /контрольная сумма/);
     assert.deepEqual(await fs.readdir(dir), []); // повреждённый установщик не остаётся на диске
+    digest = null;
+    assert.equal(await checkUpdate('a/b', '1.2.0', api, api), null);
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });
@@ -437,6 +554,7 @@ test('свой сервер авторизации (authlib-injector): поис�
     assert.deepEqual(await resolveAuthServer(site), { api: `${site}/api/yggdrasil`, name: 'Тестовый скин-сервер' });
     await assert.rejects(resolveAuthServer(`${site}/plain`), /нет сервера авторизации/);
     await assert.rejects(resolveAuthServer('http://example.com'), /https/); // пароль по открытому каналу не отправляем
+    await assert.rejects(resolveAuthServer('https://user@example.com'), /логин или пароль/);
     await assert.rejects(customLogin(site, 'u', 'wrong'), /Неверный логин или пароль/);
     const acc = await customLogin(site, 'u', 'secret');
     assert.deepEqual([acc.type, acc.name, acc.uuid, acc.accessToken, acc.server, acc.serverName], ['custom', 'Hero', 'abc123', 'tok1', `${site}/api/yggdrasil`, 'Тестовый скин-сервер']);
@@ -466,13 +584,18 @@ test('сборка: выключенный мод остаётся выключ�
   const list = async () => (await fs.readdir(mods)).sort();
   try {
     publish('1', [file('mods/keep.jar', 'K1'), file('mods/shader.jar', 'S1'), file('mods/gone.jar', 'G1'), file('mods/dup.jar', 'D1')]);
-    await syncPack(root, url);
+    await syncPack(root, url, { plan: packPlan });
     await fs.rename(path.join(mods, 'shader.jar'), path.join(mods, 'shader.jar.disabled')); // игрок выключил
     await fs.rename(path.join(mods, 'gone.jar'), path.join(mods, 'gone.jar.disabled'));
     await fs.copyFile(path.join(mods, 'dup.jar'), path.join(mods, 'dup.jar.disabled')); // след старого бага: обе копии
 
     publish('2', [file('mods/keep.jar', 'K1'), file('mods/shader.jar', 'S2'), file('mods/dup.jar', 'D1')]); // shader обновился, gone убран
-    await syncPack(root, url);
+    served['/files/mods/shader.jar'] = 'BAD';
+    await assert.rejects(syncPack(root, url, { plan: packPlan }), /хеш/);
+    assert.ok((await list()).includes('dup.jar.disabled'));
+    assert.ok((await list()).includes('gone.jar.disabled'));
+    served['/files/mods/shader.jar'] = 'S2';
+    await syncPack(root, url, { plan: packPlan });
     assert.deepEqual(await list(), ['dup.jar', 'keep.jar', 'shader.jar.disabled']);
     assert.equal(await fs.readFile(path.join(mods, 'shader.jar.disabled'), 'utf8'), 'S2'); // обновлён, но выключен
   } finally {
@@ -484,10 +607,7 @@ test('сборка: выключенный мод остаётся выключ�
 test('проверка модов: зависимости, дубли, несовместимости с версиями, чужой загрузчик', async () => {
   const fs = await import('node:fs/promises');
   const os = await import('node:os');
-  const { execFile } = await import('node:child_process');
-  const { promisify } = await import('node:util');
   const { checkMods, satisfies } = await import('../src/main/core/modcheck.js');
-  const TAR = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-mc-'));
   const mods = path.join(root, 'mods');
   await fs.mkdir(mods);
@@ -498,8 +618,7 @@ test('проверка модов: зависимости, дубли, несо�
       await fs.mkdir(path.dirname(path.join(dir, name)), { recursive: true });
       await fs.writeFile(path.join(dir, name), typeof body === 'string' ? body : JSON.stringify(body));
     }
-    await promisify(execFile)(TAR, ['-a', '-cf', path.join(mods, file.replace(/\.disabled$/, '') + '.zip'), '-C', dir, ...Object.keys(files)]); // без «./» в именах — как в настоящих jar
-    await fs.rename(path.join(mods, file.replace(/\.disabled$/, '') + '.zip'), path.join(mods, file));
+    await zipFiles(path.join(mods, file), dir, Object.keys(files));
     await fs.rm(dir, { recursive: true, force: true });
   };
   try {
@@ -530,7 +649,7 @@ test('проверка модов: зависимости, дубли, несо�
 test('резервные копии: сохранить, восстановить, хранить последние 5', async () => {
   const fs = await import('node:fs/promises');
   const os = await import('node:os');
-  const { makeBackup, listBackups, restoreBackup } = await import('../src/main/core/backup.js');
+  const { makeBackup, listBackups, removeBackup, restoreBackup } = await import('../src/main/core/backup.js');
   const { createInstance, gameDir } = await import('../src/main/core/instances.js');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-bk-'));
   try {
@@ -551,9 +670,23 @@ test('резервные копии: сохранить, восстановит�
     for (let n = 0; n < 6; n++) await makeBackup(root, inst.id, `#${n}`, Date.now() + 1000 + n);
     assert.equal((await listBackups(root, inst.id)).length, 5);
     await assert.rejects(restoreBackup(root, inst.id, '../x'), /Некорректная/);
+    const [backup] = await listBackups(root, inst.id);
+    await assert.rejects(removeBackup(root, inst.id, '../x', () => assert.fail('invalid path reached trash')), /Некорректная/);
+    await removeBackup(root, inst.id, backup.name, (source) => fs.rename(source, path.join(root, 'discarded-backup')));
+    assert.equal((await listBackups(root, inst.id)).length, 4);
+    assert.equal(await fs.readFile(path.join(g, 'saves', 'Мир', 'level.dat'), 'utf8'), 'v1');
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('заготовка CurseForge отличает обязательные моды и фиксирует загрузчик', () => {
+  const minecraft = { version: '1.21', modLoaders: [{ id: 'plain' }, { id: 'fabric-0.18.0', primary: true }] };
+  const files = [{ projectID: 1, fileID: 2 }, { projectID: 3, fileID: 4, required: false }];
+  assert.deepEqual(curseForgeManifest({ name: 'Pack', minecraft, files }), {
+    name: 'Pack', minecraft: '1.21', loader: 'fabric-0.18.0', files: [files[0]], overrides: 'overrides',
+  });
+  assert.throws(() => curseForgeManifest({ minecraft, files: [{ projectID: -1, fileID: 2 }] }), /Некорректные/);
 });
 
 test('перенос из других лаунчеров: находит папки, копирует без перезаписи', async () => {
@@ -667,6 +800,8 @@ test('обновление лаунчера через latest.yml: без API, �
   let apiCalls = 0;
   const server = http.createServer((req, res) => {
     if (req.url === '/a/b/releases/latest/download/latest.yml') return res.end(yml);
+    if (req.url === '/a/b/releases/download/v1.3.5/latest.yml') return res.end(yml.replaceAll('1.4.0', '1.3.5'));
+    if (req.url === '/repos/a/b/releases/tags/v1.3.6') return res.writeHead(404).end('{}');
     if (req.url === '/a/b/releases/download/v1.4.0/ShizoLauncher-Setup-1.4.0.exe') return res.end(exe);
     if (req.url.startsWith('/repos/')) {
       apiCalls++;
@@ -682,8 +817,44 @@ test('обновление лаунчера через latest.yml: без API, �
     assert.equal(apiCalls, 0);
     const info = await checkUpdate('a/b', '1.3.2', base, base);
     assert.deepEqual([info.version, info.size, info.notes], ['1.4.0', exe.length, '']); // описание недоступно — не беда
+    const order = '1.3.5, 1.4.0';
+    assert.equal((await checkUpdate('a/b', '1.3.2', base, base, order)).version, '1.3.5');
+    assert.equal((await checkUpdate('a/b', '1.3.5', base, base, '1.3.5')).version, '1.4.0');
+    await assert.rejects(checkUpdate('a/b', '1.3.2', base, base, '1.3.6'), /Обязательная версия 1.3.6/);
+    await assert.rejects(checkUpdate('a/b', '1.3.2', base, base, '1.4.0, 1.3.5'), /порядке возрастания/);
     assert.equal(await fs.readFile(await downloadUpdate(info, dir), 'utf8'), 'installer-1.4.0');
     await assert.rejects(downloadUpdate({ ...info, sha512: 'AAAA' }, dir), /контрольная сумма/);
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('очередь лаунчера: файл из админки, локальный приоритет и кэш общей очереди', async () => {
+  const fs = await import('node:fs/promises');
+  const http = await import('node:http');
+  const os = await import('node:os');
+  const { loadLauncherUpdatePolicy } = await import('../src/main/core/update.js');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-policy-'));
+  let requests = 0;
+  let payload = { checkpoints: ['1.2.2', '1.2.4'] };
+  const server = http.createServer((_req, res) => {
+    requests++;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(payload));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/launcher-updates.json`;
+  try {
+    assert.deepEqual(await loadLauncherUpdatePolicy(dir, url), payload);
+    await fs.writeFile(path.join(dir, 'launcher-updates.json'), '{"checkpoints":[]}');
+    assert.deepEqual(await loadLauncherUpdatePolicy(dir, url), { checkpoints: [] });
+    assert.equal(requests, 1);
+    await fs.unlink(path.join(dir, 'launcher-updates.json'));
+    payload = { checkpoints: ['1.2.4', '1.2.2'] };
+    assert.deepEqual(await loadLauncherUpdatePolicy(dir, url), { checkpoints: ['1.2.2', '1.2.4'] });
+    await fs.writeFile(path.join(dir, 'launcher-updates.json'), '{"checkpoints":["1.2.2,1.2.4"]}');
+    await assert.rejects(loadLauncherUpdatePolicy(dir, url), /список версий/);
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

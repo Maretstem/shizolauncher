@@ -5,9 +5,10 @@ import { createHash, generateKeyPairSync, createSign } from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { location } from './locations.js';
 
-const skinFile = (root, accId) => path.join(root, 'skins', `${createHash('sha1').update(accId).digest('hex')}.png`);
-const metaFile = (root) => path.join(root, 'skins', 'skins.json');
+const skinFile = (root, accId) => path.join(location(root, 'skins'), `${createHash('sha1').update(accId).digest('hex')}.png`);
+const metaFile = (root) => path.join(location(root, 'skins'), 'skins.json');
 
 async function readMeta(root) {
   return JSON.parse(await fs.readFile(metaFile(root), 'utf8').catch(() => '{}'));
@@ -24,7 +25,7 @@ export function checkSkinPng(buf) {
 export async function setLocalSkin(root, accId, file, slim) {
   const buf = await fs.readFile(file);
   checkSkinPng(buf);
-  await fs.mkdir(path.join(root, 'skins'), { recursive: true });
+  await fs.mkdir(location(root, 'skins'), { recursive: true });
   await fs.writeFile(skinFile(root, accId), buf);
   const meta = await readMeta(root);
   meta[accId] = { slim: !!slim, at: Date.now() };
@@ -48,7 +49,7 @@ export async function getLocalSkin(root, accId) {
 
 // Ключ подписи текстур: игра проверяет подпись, authlib-injector подставляет ей наш открытый ключ
 async function keys(root) {
-  const file = path.join(root, 'skins', 'signing-key.pem');
+  const file = path.join(location(root, 'skins'), 'signing-key.pem');
   const pem = await fs.readFile(file, 'utf8').catch(() => null);
   if (pem) return { privateKey: pem, publicKey: (await import('node:crypto')).createPublicKey(pem).export({ type: 'spki', format: 'pem' }) };
   const k = generateKeyPairSync('rsa', { modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });

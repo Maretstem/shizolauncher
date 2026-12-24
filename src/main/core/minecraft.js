@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensureForge, forgeVersions, isForge } from './forge.js';
 import { downloadAll, fetchJson, readJson, unzip, writeJson } from './net.js';
+import { location } from './locations.js';
 
 const MANIFEST_URL = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json';
 const JAVA_URL = 'https://piston-meta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json';
@@ -42,9 +43,15 @@ export function mavenPath(name) {
 }
 
 let manifestCache;
+let minecraftSources = { metadata: MANIFEST_URL, resources: RESOURCES_URL };
+export function setMinecraftSources(metadata, resources) {
+  const next = { metadata: metadata || MANIFEST_URL, resources: (resources || RESOURCES_URL).replace(/\/+$/, '') };
+  if (next.metadata !== minecraftSources.metadata) manifestCache = undefined;
+  minecraftSources = next;
+}
 export async function versionList() {
   if (!manifestCache || Date.now() - manifestCache.at > 600_000) {
-    manifestCache = { at: Date.now(), data: await fetchJson(MANIFEST_URL) };
+    manifestCache = { at: Date.now(), data: await fetchJson(minecraftSources.metadata) };
   }
   return manifestCache.data;
 }
@@ -130,7 +137,7 @@ async function assetTasks(root, v) {
   // shortcut: версии до 1.7 ждут ресурсы в другой раскладке (virtual/resources) — там не будет звука; добавить копирование, если понадобятся
   return Object.values(objects).map((o) => ({
     dest: path.join(root, 'assets', 'objects', o.hash.slice(0, 2), o.hash),
-    url: `${RESOURCES_URL}/${o.hash.slice(0, 2)}/${o.hash}`,
+    url: `${minecraftSources.resources}/${o.hash.slice(0, 2)}/${o.hash}`,
     sha1: o.hash,
     size: o.size,
     quick: true,
@@ -140,7 +147,8 @@ async function assetTasks(root, v) {
 // force — перепроверить все файлы Java по хешам («Проверить файлы игры»). count(n) — сколько файлов пришлось скачать.
 export async function ensureJava(root, v, opts = {}, { force, count } = {}) {
   const component = v.javaVersion?.component ?? 'jre-legacy';
-  const home = path.join(root, 'runtimes', component);
+  if (!/^[\w-]+$/.test(component)) throw new Error('Неизвестный компонент Java');
+  const home = path.join(location(root, 'runtimes'), component);
   const bin = path.join(home, OS.name === 'osx' ? 'jre.bundle/Contents/Home/bin/java' : OS.name === 'windows' ? 'bin/javaw.exe' : 'bin/java');
   const marker = path.join(home, '.installed');
   // Метки мало: если сам исполняемый файл пропал, Java нужно доустановить
@@ -193,7 +201,7 @@ export function buildArgs(v, vars, { features = {}, jvmExtra = [], gameExtra = [
   return [...jvmExtra, ...jvm.map(sub), v.mainClass, ...game.map(sub), ...gameExtra];
 }
 
-export async function launch({ root, versionId, gameDir, account, memory = 4096, minMemory, systemProxy = true, jvmArgs = [], javaPath, server, width, height, fullscreen, agent, signal, onProgress, onLog }) {
+export async function launch({ root, versionId, gameDir, account, memory = 4096, minMemory, systemProxy = true, jvmArgs = [], javaPath, server, width, height, fullscreen, agent, wrapper, env, beforeSpawn, resolveArgs, signal, onProgress, onLog }) {
   const { v, java, classpath, natives } = await install(root, versionId, { signal, onProgress, javaPath });
   const nativesDir = path.join(gameDir, '..', 'natives');
   await fs.mkdir(gameDir, { recursive: true });
@@ -214,7 +222,7 @@ export async function launch({ root, versionId, gameDir, account, memory = 4096,
     auth_session: account.accessToken || '0',
     auth_xuid: '',
     clientid: '',
-    user_type: account.type === 'microsoft' ? 'msa' : account.type === 'offline' ? 'legacy' : 'mojang',
+    user_type: account.type === 'offline' ? 'legacy' : 'mojang',
     user_properties: '{}',
     version_name: v.id,
     version_type: 'ShizoLauncher',
@@ -230,18 +238,30 @@ export async function launch({ root, versionId, gameDir, account, memory = 4096,
     launcher_version: '1.2.0',
     resolution_width: String(width || ''),
     resolution_height: String(height || ''),
-    quickPlayMultiplayer: server ? (server.explicit ? `${server.host}:${server.port}` : server.host) : '', // без порта игра сама прочтёт SRV-запись
+    quickPlayMultiplayer: server ? (server.explicit ? `${server.host.includes(':') ? `[${server.host}]` : server.host}:${server.port}` : server.host) : '', // без порта игра сама прочтёт SRV-запись
   };
-  const args = buildArgs(v, vars, {
+  const argOptions = {
     features: { has_custom_resolution: !!(width && height), is_quick_play_multiplayer: quickPlay },
     // useSystemProxies: Java сама по себе игнорирует прокси Windows, и у игроков с VPN/прокси не работают вход и скины.
     // Но Java отправляет через прокси Windows и запросы к 127.0.0.1, не глядя на исключения, — и прокси отвечает 503.
     // Поэтому со своим скином (локальный сервер) прокси выключаем: офлайн-игре он не нужен.
     jvmExtra: [`-Xmx${memory}M`, ...(minMemory ? [`-Xms${Math.min(minMemory, memory)}M`] : []), ...(systemProxy ? ['-Djava.net.useSystemProxies=true'] : []), ...(agent ? [`-javaagent:${agent.jar}=${agent.target}`, ...(agent.prefetched ? [`-Dauthlibinjector.yggdrasil.prefetched=${agent.prefetched}`] : [])] : []), ...jvmArgs],
     gameExtra: [...(server && !quickPlay ? ['--server', server.host, '--port', String(server.port)] : []), ...(fullscreen ? ['--fullscreen'] : [])],
-  });
-  const child = spawn(java, args, { cwd: gameDir });
+  };
+  const profile = { arguments: v.arguments, minecraftArguments: v.minecraftArguments, mainClass: v.mainClass };
+  const args = (await resolveArgs?.({ profile, vars, os: OS, ...argOptions })) ?? buildArgs(v, vars, argOptions);
+  // Команда-обёртка (как в Prism): запускает Java через другую программу, например optirun
+  const [cmd, ...pre] = wrapper ? splitCommand(wrapper) : [];
+  await beforeSpawn?.(java);
+  signal?.throwIfAborted();
+  const child = spawn(cmd ?? java, cmd ? [...pre, java, ...args] : args, { cwd: gameDir, env: env ? { ...process.env, ...env } : undefined });
   child.stdout.on('data', (d) => onLog?.(d.toString()));
   child.stderr.on('data', (d) => onLog?.(d.toString()));
   return child;
+}
+
+// "a b" c -> ['a b', 'c']: строка команды из настроек в программу и аргументы
+export function splitCommand(line) {
+  return [...String(line ?? '').matchAll(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)]
+    .map(([arg]) => arg.replace(/"([^"]*)"|'([^']*)'/g, (_, double, single) => double ?? single));
 }

@@ -1,6 +1,6 @@
 // Сеть и файлы: JSON-запросы, параллельные загрузки с проверкой SHA-1, безопасные пути.
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -11,8 +11,19 @@ import { promisify } from 'node:util';
 // Electron подставляет сюда net.fetch: он ходит через системный прокси, обычный fetch из Node — нет
 let doFetch = fetch;
 export const useFetch = (f) => void (doFetch = f);
+let planDownloads;
+export const useDownloadPlan = (plan) => { planDownloads = plan; };
+
+// Настройки «Задания» (как в Prism): потоки загрузки, повторы и ожидание ответа сервера
+const limits = { threads: 12, retries: 3, timeout: 60 };
+export const setNetLimits = (o = {}) => {
+  limits.threads = Math.min(32, Math.max(1, Number(o.threads) || 12));
+  limits.retries = Math.min(10, Math.max(1, Number(o.retries) || 3));
+  limits.timeout = Math.min(600, Math.max(5, Number(o.timeout) || 60));
+};
 
 const UA = { 'User-Agent': 'ShizoLauncher/1.0 (minecraft launcher)' };
+export const setUserAgent = (value) => { UA['User-Agent'] = value || 'ShizoLauncher/1.0 (minecraft launcher)'; };
 
 // Обычный запрос тем же транспортом (с системным прокси в Electron) — когда нужен сам ответ, а не JSON
 export const rawFetch = (url, init = {}) => doFetch(url, { ...init, headers: { ...UA, ...init.headers } });
@@ -44,8 +55,14 @@ export async function readJson(file, fallback = null) {
 
 export async function writeJson(file, data) {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file + '.tmp', JSON.stringify(data, null, 2));
-  await fs.rename(file + '.tmp', file); // атомарно: при сбое не останется полфайла
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, JSON.stringify(data, null, 2), { flag: 'wx' });
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 // Путь из внешних данных (манифест сборки, mrpack) не должен выходить за пределы base.
@@ -97,7 +114,10 @@ async function fetchTo(t, signal, onBytes) {
   for (let attempt = 1; ; attempt++) {
     let got = 0;
     try {
-      const res = await doFetch(t.url, { headers: UA, signal });
+      // Ожидание ответа — только до заголовков: большой файл может качаться дольше
+      const wait = new AbortController();
+      const timer = setTimeout(() => wait.abort(new Error(`Сервер не ответил за ${limits.timeout} с: ${t.url}`)), limits.timeout * 1000);
+      const res = await doFetch(t.url, { headers: UA, signal: signal ? AbortSignal.any([signal, wait.signal]) : wait.signal }).finally(() => clearTimeout(timer));
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${t.url}`);
       const hash = createHash('sha1');
       const tap = new Transform({
@@ -116,7 +136,7 @@ async function fetchTo(t, signal, onBytes) {
       onBytes(-got);
       await fs.rm(part, { force: true });
       if (signal?.aborted) throw new Error('Отменено');
-      if (attempt >= 3) throw e;
+      if (attempt >= limits.retries) throw e;
       await new Promise((r) => setTimeout(r, 500 * attempt));
     }
   }
@@ -128,29 +148,36 @@ async function pool(items, limit, fn) {
   const worker = async () => {
     while (i < items.length && !failed) {
       try {
-        await fn(items[i++]);
+        const index = i++;
+        await fn(items[index], index);
       } catch (e) {
         failed = true;
         throw e;
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const rejected = settled.find((result) => result.status === 'rejected');
+  if (rejected) throw rejected.reason;
 }
 
 // Скачивает только то, чего нет или что не прошло проверку. Возвращает число скачанных файлов.
 export async function downloadAll(tasks, { signal, onProgress = () => {} } = {}) {
   const unique = [...new Map(tasks.map((t) => [t.dest, t])).values()];
   const need = [];
-  await pool(unique, 32, async (t) => {
-    if (!(await isValid(t))) need.push(t);
+  const plan = unique.length >= 12 ? await planDownloads?.(unique.map((t) => ({
+    dest: t.dest, size: t.size, keep: !!t.keep, check_hash: !!t.sha1 && !t.quick,
+  })), signal) : undefined;
+  await pool(unique, 32, async (t, index) => {
+    if (plan?.[index] === 'fetch') need.push(t);
+    else if (plan?.[index] !== 'existing' && !(await isValid(t))) need.push(t);
   });
   const totalBytes = need.reduce((sum, t) => sum + (t.size ?? 0), 0);
   let bytes = 0;
   let files = 0;
   const report = () => onProgress({ files, totalFiles: need.length, bytes, totalBytes });
   if (need.length) report();
-  await pool(need, 12, async (t) => {
+  await pool(need, limits.threads, async (t) => {
     await fetchTo(t, signal, (n) => {
       bytes += n;
       report();

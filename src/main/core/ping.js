@@ -29,16 +29,28 @@ const text = (c) => (typeof c === 'string' ? c : (c?.text ?? '') + (c?.extra ?? 
 
 // explicit — порт написан в адресе. Без него игра сама находит порт по SRV-записи домена (как play.shizostan.fun)
 export function parseAddress(address) {
-  const [host, port] = String(address).trim().split(':');
+  const value = String(address).trim();
+  const ipv6 = /^\[([^\]]+)\](?::(\d+))?$/.exec(value);
+  if (ipv6) return { host: ipv6[1], port: Number(ipv6[2]) || 25565, explicit: !!Number(ipv6[2]) };
+  if (net.isIP(value) === 6) return { host: value, port: 25565, explicit: false };
+  const [host, port] = value.split(':');
   return { host, port: Number(port) || 25565, explicit: !!Number(port) };
 }
 
-export async function ping(address, timeout = 4000) {
-  let { host, port } = parseAddress(address);
-  if (!address.includes(':')) {
+export async function pingEndpoint(address) {
+  const { host, port, explicit } = parseAddress(address);
+  if (!host || port < 1 || port > 65535) throw new Error('Некорректный адрес сервера');
+  if (!explicit && !net.isIP(host)) {
     const [srv] = await dns.resolveSrv(`_minecraft._tcp.${host}`).catch(() => []);
-    if (srv) ({ name: host, port } = srv);
+    if (srv) return { host: srv.name, port: srv.port };
   }
+  return { host, port };
+}
+
+export async function ping(address, timeout = 4000, native) {
+  const { host, port } = await pingEndpoint(address);
+  const status = await native?.(host, port);
+  if (status !== undefined) return status;
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const sock = net.connect({ host, port });

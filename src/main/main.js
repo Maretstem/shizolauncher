@@ -1,17 +1,19 @@
 // Главный процесс: окно, хранение настроек/аккаунтов, IPC-мост к ядру.
-import { spawn } from 'node:child_process';
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, protocol, safeStorage, shell, Tray } from 'electron';
-import { readFileSync } from 'node:fs';
+import { execFile, spawn } from 'node:child_process';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, protocol, safeStorage, session, shell, Tray } from 'electron';
+import { constants as fsConstants, readdirSync, readFileSync, watch } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { diskUsage, GAME, SHARED } from './core/files.js';
 import { cleanCache, diagnose, recommendFlags, recommendMemory } from './core/care.js';
-import { authAgent, customLogin, ensureAuthlibInjector, elyLogin, freshAccount, msAuthRequest, msFinishLogin, msRedirectCode, offlineAccount } from './core/auth.js';
+import { authAgent, customLogin, ensureAuthlibInjector, elyLogin, freshAccount, offlineAccount } from './core/auth.js';
 import * as instances from './core/instances.js';
-import { ensureLoader, install, launch, loaderVersions, versionList } from './core/minecraft.js';
+import { ensureJava, ensureLoader, install, launch, loaderVersions, resolveVersion, setMinecraftSources, splitCommand, versionList } from './core/minecraft.js';
 import * as modrinth from './core/modrinth.js';
-import { fetchJson, readJson, useFetch, writeJson } from './core/net.js';
+import { fetchJson, postJson, readJson, safeJoin, setNetLimits, setUserAgent, useDownloadPlan, useFetch, writeJson, zipFiles } from './core/net.js';
 import { fetchPack, PACK_ID, packStatus, syncPack } from './core/pack.js';
 import { diffNews, fetchDevlog, wanted } from './core/devlog.js';
 import { loadSkin } from './core/skin.js';
@@ -19,17 +21,26 @@ import { findJavas } from './core/java.js';
 import { addServer, listServers, listWorlds, removeServer, worldDir } from './core/worlds.js';
 import { getLocalSkin, removeLocalSkin, setLocalSkin, startSkinServer } from './core/localskin.js';
 import { exportMrpack, exportPrism, findInstances, importArchive, importInstance } from './core/transfer.js';
-import { checkUpdate, downloadUpdate } from './core/update.js';
-import { listBackups, makeBackup, restoreBackup } from './core/backup.js';
+import { checkUpdate, downloadUpdate, launcherUpdatePolicy, loadLauncherUpdatePolicy, updateCheckpoints } from './core/update.js';
+import { listBackups, makeBackup, removeBackup, restoreBackup } from './core/backup.js';
 import { showPresence } from './core/discord.js';
 import { findSources, importFrom } from './core/importer.js';
 import { disableLowEnd, enableLowEnd } from './core/lowend.js';
-import { checkMods } from './core/modcheck.js';
+import { checkMods, readMod } from './core/modcheck.js';
 import { parseAddress, ping } from './core/ping.js';
+import { migrateAppearance } from './core/themes.js';
+import { EXTRA_DEFAULTS, gameEnvironment, proxyConfig, redactGameLog, validateExtraSettings } from './core/settings.js';
+import { location, locationType, setLocations } from './core/locations.js';
+import { checkRelay, claimWorld, createRoom, downloadWorld, expandWorld, hostRoom, joinRoom, parseInvitation, relayInvitation, relayUrl, releaseWorld, roomCode } from './core/multi.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // Своя папка: %APPDATA%\Shizolauncher занята старым лаунчером
 const ROOT = process.env.SHIZO_DATA ?? path.join(app.getPath('appData'), 'ShizostanLauncher');
+// Electron creates its data directory during startup, so inspect it before configuring userData.
+const freshProfile = (() => {
+  try { return readdirSync(ROOT).every((entry) => entry === 'electron'); }
+  catch (error) { return error.code === 'ENOENT'; }
+})();
 app.setPath('userData', path.join(ROOT, 'electron'));
 
 useFetch((url, init) => net.fetch(url, init));
@@ -38,14 +49,17 @@ const brand = JSON.parse(readFileSync(path.join(here, '../../launcher.config.jso
 const DEFAULTS = { memory: 4096, javaPath: '', jvmArgs: '', autoJoin: true, selected: null, current: PACK_ID, theme: 'sunset', accent: '', bgImage: '', bgBlur: 0, bgDim: 45, autoClean: true, bgUpdate: true, discordPresence: true, modCheck: true, autostart: false, closeToTray: false, notifications: true, notify: { launcher: true, pack: true, news: true, devlog: true }, onLaunch: 'keep', gameWidth: 0, gameHeight: 0, gameFullscreen: false, uiMode: 'modern', sortBy: 'played', collapsedGroups: [], showServerPack: true, autoUpdate: true, splash: true, liveBg: true, uiScale: 100, calm: false, minMemory: 512, autoJava: true, warnLowMemory: true, modWarn: true };
 const HOSTS = { 'Серверы Minecraft': 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', Fabric: 'https://meta.fabricmc.net/v2/versions/loader', Modrinth: 'https://api.modrinth.com/v2/tag/loader', 'Ely.by': 'https://authserver.ely.by/' };
 // Картинки с диска (скриншоты, свой фон) окно получает только через эту схему — прямого доступа к файлам у него нет
-protocol.registerSchemesAsPrivileged([{ scheme: 'shizo', privileges: { standard: true, secure: true } }]);
+protocol.registerSchemesAsPrivileged([{ scheme: 'shizo', privileges: { standard: true, secure: true, stream: true } }]);
 // Адрес сборки, сервера и Azure ID задаёт только launcher.config.json: игрок их больше не меняет
-const SETTING_KEYS = Object.keys(DEFAULTS);
+const SETTING_KEYS = [...Object.keys(DEFAULTS), ...Object.keys(EXTRA_DEFAULTS), 'launcherUpdateOrder', 'language', 'setupComplete'];
 const ADMIN_ONLY = ['packUrl', 'serverAddress', 'azureClientId'];
 const settingsFile = path.join(ROOT, 'settings.json');
 const accountsFile = path.join(ROOT, 'accounts.bin');
+const proxyCredentialsFile = path.join(ROOT, 'proxy.bin');
 const seenFile = path.join(ROOT, 'notified.json'); // что уже показывали в уведомлениях
 const ICON = path.join(here, '../renderer/assets/icon.png');
+const rendererFile = path.join(here, '../renderer/index.html');
+const rendererUrl = pathToFileURL(rendererFile).href;
 // Запуск из автозагрузки Windows: окно не показываем, лаунчер живёт в трее
 const hiddenStart = process.argv.includes('--hidden');
 
@@ -64,16 +78,116 @@ async function updatePack(opts) {
     opts.onProgress?.({ label: 'Сохраняю миры и настройки', files: 0, totalFiles: 1, bytes: 0, totalBytes: 0 });
     await makeBackup(ROOT, PACK_ID, `перед обновлением сборки до ${status.latest}`);
   }
-  return syncPack(ROOT, cfg.packUrl, { ...opts, server: cfg.serverAddress });
+  return syncPack(ROOT, cfg.packUrl, {
+    ...opts,
+    server: cfg.serverAddress,
+    plan: (input) => runRust('pack-plan', [], { input, signal: opts.signal }),
+  });
 }
 let settings = {};
+let settingsWrite = Promise.resolve();
 let accounts = [];
+let proxyCredentials = null;
 const jobs = new Map(); // id -> AbortController
 const games = new Map(); // id экземпляра -> процесс игры
+let multiHost;
+let multiGuest;
 
-const config = () => ({ ...DEFAULTS, ...brand, ...Object.fromEntries(Object.entries(settings).filter(([, v]) => v !== '' && v != null)) });
+function relayAddress() {
+  const cfg = config();
+  if (!cfg.multiEnabled) throw new Error('Включи ShizoMulti в настройках');
+  if (!cfg.multiRelay) throw new Error('Укажи адрес ретранслятора ShizoMulti');
+  return relayUrl(cfg.multiRelay);
+}
+
+function multiStatus() {
+  return multiHost ? { instance: multiHost.id, invite: relayInvitation(multiHost.relay, roomCode(multiHost.info.room, multiHost.info.viewer)), hosting: !!multiHost.close } : null;
+}
+
+async function worldStaging(fn, base = ROOT) {
+  await fs.mkdir(base, { recursive: true });
+  const temporary = await fs.mkdtemp(path.join(base, '.multi-'));
+  try { return await fn(temporary); }
+  finally { await fs.rm(temporary, { recursive: true, force: true }); }
+}
+
+const config = () => ({ language: 'ru', setupComplete: false, ...DEFAULTS, ...EXTRA_DEFAULTS, ...(app.getVersion().includes('-beta.') ? { launcherChecks: false } : {}), ...Object.fromEntries(Object.entries(settings).filter(([key, value]) => SETTING_KEYS.includes(key) && value !== '' && value != null)), ...brand });
+function applyNetworkSettings(cfg) {
+  setNetLimits({ threads: cfg.downloadThreads, retries: cfg.downloadAttempts, timeout: cfg.httpTimeout });
+  setUserAgent(cfg.userAgent.replaceAll('$LAUNCHER_VER', app.getVersion()));
+  setMinecraftSources(cfg.metadataUrl, cfg.resourcesUrl);
+}
+
+async function runHook(command, opts) {
+  if (!command?.trim()) return;
+  const [file, ...args] = splitCommand(command);
+  if (!file) return;
+  await promisify(execFile)(file, args, { ...opts, timeout: 60000, windowsHide: true });
+}
+let policyRequest;
+function getUpdatePolicy() {
+  return policyRequest ??= loadLauncherUpdatePolicy(ROOT, brand.launcherUpdatePolicyUrl)
+    .finally(() => { policyRequest = undefined; });
+}
+
+async function watchScreenshots(id) {
+  const dir = path.join(instances.gameDir(ROOT, id), 'screenshots');
+  await fs.mkdir(dir, { recursive: true });
+  const seen = new Set(await fs.readdir(dir));
+  const pending = new Map();
+  const watcher = watch(dir, (_event, file) => {
+    if (!file || seen.has(file) || !/\.png$/i.test(file)) return;
+    clearTimeout(pending.get(file));
+    pending.set(file, setTimeout(() => {
+      pending.delete(file);
+      try {
+        const image = nativeImage.createFromPath(instances.screenshotFile(ROOT, id, file));
+        if (!image.isEmpty()) {
+          clipboard.writeImage(image);
+          seen.add(file);
+        }
+      } catch { /* The screenshot may have been canceled. */ }
+    }, 350));
+  });
+  watcher.on('error', () => watcher.close());
+  return () => {
+    watcher.close();
+    for (const timer of pending.values()) clearTimeout(timer);
+  };
+}
+
+async function runRust(command, args = [], { input, signal, timeout } = {}) {
+  const name = process.platform === 'win32' ? 'shizo-core.exe' : 'shizo-core';
+  const binary = app.isPackaged ? path.join(process.resourcesPath, name) : path.join(here, '../../rust-core/target/release', name);
+  try {
+    const processResult = promisify(execFile)(binary, [command, ...args], { windowsHide: true, maxBuffer: 8 * 1024 * 1024, signal, timeout });
+    if (input !== undefined) {
+      processResult.child.stdin.on('error', () => {}); // The child result reports early exit or cancellation.
+      processResult.child.stdin.end(JSON.stringify(input));
+    }
+    const { stdout } = await processResult;
+    return JSON.parse(stdout);
+  } catch (error) {
+    if (!app.isPackaged && error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+const serverPing = (address) => ping(String(address), 4000,
+  (host, port) => runRust('minecraft-ping', [host, String(port)], { timeout: 5000 }));
+const scanJavas = () => findJavas(ROOT, process.env, (input) => runRust('java-scan', [], { input }));
+useDownloadPlan((input, signal) => runRust('download-plan', [], { input, signal }));
+const getLauncherUpdate = async () => {
+  if (process.platform !== 'win32') return null;
+  const cfg = config();
+  const policy = await getUpdatePolicy();
+  const order = policy ? policy.checkpoints : cfg.launcherUpdateOrder;
+  return checkUpdate(cfg.updateRepo, app.getVersion(), undefined, undefined, order,
+    (current, versions) => runRust('next-update', [current, versions.join(',')]));
+};
 const send = (channel, data) => win?.webContents.send(channel, data);
 const publicAccount = ({ id, type, name, uuid, serverName }) => ({ id, type, name, uuid, serverName });
+const supportedAccounts = () => accounts.filter((account) => ['ely', 'custom', 'offline'].includes(account.type));
+const redactLog = (text) => redactGameLog(text, accounts.flatMap((account) => [account.accessToken, account.refreshToken]));
 
 async function loadAccounts() {
   try {
@@ -88,17 +202,73 @@ async function saveAccounts() {
   // Токены шифруются ключом ОС (DPAPI на Windows); без него (редкий Linux без keyring) — открытым текстом
   await fs.writeFile(accountsFile, (await safeStorage.isAsyncEncryptionAvailable()) ? await safeStorage.encryptStringAsync(json) : json);
 }
-async function saveSettings(patch) {
+async function setProxyCredentials(username, password) {
+  const cfg = config();
+  if (!username && !password) {
+    await fs.rm(proxyCredentialsFile, { force: true });
+    proxyCredentials = null;
+  } else {
+    if (cfg.proxyMode !== 'http' || !cfg.proxyHost || !username) throw new Error('Включи HTTP-прокси и укажи имя пользователя');
+    if (!(await safeStorage.isAsyncEncryptionAvailable())) throw new Error('Шифрование пароля средствами ОС недоступно');
+    const secret = { host: cfg.proxyHost.toLowerCase(), port: cfg.proxyPort, username, password };
+    await fs.mkdir(ROOT, { recursive: true });
+    await fs.writeFile(proxyCredentialsFile + '.tmp', await safeStorage.encryptStringAsync(JSON.stringify(secret)));
+    await fs.rename(proxyCredentialsFile + '.tmp', proxyCredentialsFile);
+    proxyCredentials = secret;
+  }
+  await session.defaultSession.clearAuthCache();
+  await session.defaultSession.closeAllConnections();
+}
+
+app.on('login', (event, _window, _details, authentication, callback) => {
+  const secret = proxyCredentials;
+  const cfg = config();
+  if (authentication.isProxy && secret && cfg.proxyMode === 'http' &&
+      String(cfg.proxyHost).toLowerCase() === secret.host && cfg.proxyPort === secret.port &&
+      String(authentication.host).toLowerCase() === secret.host && Number(authentication.port) === secret.port) {
+    event.preventDefault();
+    callback(secret.username, secret.password);
+  }
+});
+function queueSettings(task) {
+  const result = settingsWrite.then(task);
+  settingsWrite = result.catch(() => {});
+  return result;
+}
+
+const saveSettings = (patch) => queueSettings(() => commitSettings(patch));
+
+async function commitSettings(patch, replace = false) {
   for (const k of Object.keys(patch)) if (!SETTING_KEYS.includes(k)) throw new Error(`Неизвестная настройка: ${k}`);
+  if ('launcherUpdateOrder' in patch) updateCheckpoints(patch.launcherUpdateOrder);
+  if ('language' in patch && !['ru', 'en'].includes(patch.language)) throw new Error('Неподдерживаемый язык');
+  if ('uiMode' in patch && !['modern', 'classic'].includes(patch.uiMode)) throw new Error('Неизвестный вид лаунчера');
+  if ('directories' in patch && (games.size || jobs.size || multiHost)) throw new Error('Закрой игру, комнату и активные задания');
+  validateExtraSettings(patch);
+  if (patch.multiRelay) patch.multiRelay = relayUrl(patch.multiRelay);
+  const proxyKeys = ['proxyMode', 'proxyHost', 'proxyPort'];
+  if (proxyKeys.some((key) => key in patch)) {
+    await session.defaultSession.setProxy(proxyConfig({ ...config(), ...patch }));
+    await session.defaultSession.closeAllConnections();
+  }
   if ('autostart' in patch) setAutostart(!!patch.autostart);
   if ('uiScale' in patch) win?.webContents.setZoomFactor(scaleOf(patch.uiScale));
-  settings = { ...settings, ...patch };
-  await writeJson(settingsFile, settings);
+  const next = replace ? { ...patch } : { ...settings, ...patch };
+  if (patch.setupComplete === true) delete next.appearanceSetupVersion;
+  await writeJson(settingsFile, next);
+  settings = next;
+  applyNetworkSettings(config());
+  if ('directories' in patch) {
+    setLocations(ROOT, config().directories);
+    instanceList = [];
+    skins.clear();
+  }
   updateTray();
 }
 
 // Автозапуск с Windows: запись в HKCU\…\Run. В режиме разработки (electron .) запись вела бы на голый electron.exe.
 function setAutostart(on) {
+  if (process.platform !== 'win32') return;
   if (!app.isPackaged) {
     if (on) throw new Error('Автозапуск работает только в установленном лаунчере');
     return;
@@ -140,7 +310,7 @@ async function checkNews() {
   const cfg = config();
   if (cfg.notifications === false) return;
   const [launcher, pk, dev] = await Promise.all([
-    checkUpdate(cfg.updateRepo, app.getVersion()).then((u) => u?.version ?? null, () => undefined),
+    cfg.launcherChecks ? getLauncherUpdate().then((u) => u?.version ?? null, () => undefined) : undefined,
     cfg.packUrl ? fetchPack(cfg.packUrl).catch(() => null) : null,
     cfg.packUrl ? fetchDevlog(cfg.packUrl).catch(() => null) : null,
   ]);
@@ -173,6 +343,7 @@ async function addAccount(acc) {
 
 async function job(id, fn) {
   if (jobs.has(id)) throw new Error('Эта операция уже выполняется');
+  if (jobs.size >= config().maxJobs) throw new Error('Достигнут лимит параллельных задач');
   const ac = new AbortController();
   jobs.set(id, ac);
   let last = 0;
@@ -193,30 +364,49 @@ const handlers = {
   async state() {
     return {
       config: config(),
-      accounts: accounts.map(publicAccount),
+      accounts: supportedAccounts().map(publicAccount),
       instances: await instances.listInstances(ROOT),
       running: [...games.keys()],
       busy: [...jobs.keys()],
       version: app.getVersion(),
+      platform: process.platform,
+      multi: multiStatus(),
+      proxyCredentials: !!proxyCredentials,
       totalMem: Math.floor(os.totalmem() / 1048576),
       packId: PACK_ID,
       dataDir: ROOT,
+      directories: Object.fromEntries(['instances', 'runtimes', 'skins', 'icons', 'mods', 'downloads'].map((key) =>
+        [key, location(ROOT, key, key === 'downloads' ? app.getPath('downloads') : undefined)])),
     };
   },
   setSettings: (patch) => saveSettings(patch),
-  // Сброс к начальным: остаются выбранный аккаунт и сборка, автозапуск выключается
-  async resetSettings() {
-    const keep = { selected: settings.selected, current: settings.current };
-    if (settings.autostart) setAutostart(false);
-    settings = {};
-    await saveSettings(Object.fromEntries(Object.entries(keep).filter(([, v]) => v != null)));
-    win?.webContents.setZoomFactor(1);
+  async pickLocation(kind) {
+    if (!locationType(kind)) throw new Error('Неизвестная папка');
+    const result = await dialog.showOpenDialog(win, { defaultPath: location(ROOT, kind), properties: ['openDirectory', 'createDirectory'] });
+    if (result.canceled) return false;
+    await saveSettings({ directories: { ...config().directories, [kind]: result.filePaths[0] } });
+    return true;
   },
+  resetLocations() { return saveSettings({ directories: {} }); },
+  saveProxyCredentials(user, password) {
+    if (typeof user !== 'string' || typeof password !== 'string' || user.length > 200 || password.length > 1024) throw new Error('Некорректные данные для прокси');
+    return setProxyCredentials(user.trim(), password);
+  },
+  // Сброс к начальным: остаются выбранный аккаунт и сборка, автозапуск выключается
+  resetSettings: () => queueSettings(async () => {
+    const keep = { selected: settings.selected, current: settings.current, language: settings.language };
+    await commitSettings({ directories: {}, autostart: false, setupComplete: true,
+      ...Object.fromEntries(Object.entries(keep).filter(([, value]) => value != null)) }, true);
+    await session.defaultSession.setProxy({ mode: 'system' });
+    await setProxyCredentials('', '');
+    await session.defaultSession.closeAllConnections();
+    win?.webContents.setZoomFactor(1);
+  }),
   devlog: () => fetchDevlog(config().packUrl),
   testNotification: () => notify({ title: 'Уведомления ShizoLauncher работают', body: 'Так будут выглядеть новости, ивенты и обновления.', tab: 'home' }),
   // Скин для 3D-превью; кэш на 10 минут, чтобы меню не дёргало серверы скинов при каждом открытии
   async skin(id) {
-    const acc = accounts.find((a) => a.id === id);
+    const acc = supportedAccounts().find((a) => a.id === id);
     if (!acc) return null;
     const hit = skins.get(id);
     if (hit && Date.now() - hit.at < 600_000) return hit.skin;
@@ -230,44 +420,10 @@ const handlers = {
   addOffline: (name) => addAccount(offlineAccount(String(name).trim())),
   addEly: async (login, password, totp) => addAccount(await elyLogin(login, password, totp)),
   addCustom: async (server, login, password) => addAccount(await customLogin(server, login, password)),
-  msLogin: () =>
-    job('ms', ({ signal }) =>
-      new Promise((resolve, reject) => {
-        const clientId = config().azureClientId;
-        const req = msAuthRequest(clientId);
-        // Отдельная сессия в памяти: после входа в лаунчере не остаётся куки Microsoft
-        const popup = new BrowserWindow({ parent: win, modal: true, width: 520, height: 720, title: 'Вход через Microsoft', autoHideMenuBar: true, backgroundColor: '#ffffff', webPreferences: { partition: `ms-login-${Date.now()}`, sandbox: true } });
-        let done = false;
-        const finish = (fn) => {
-          if (done) return;
-          done = true;
-          if (!popup.isDestroyed()) popup.close();
-          fn();
-        };
-        const watch = (e, url) => {
-          let code;
-          try {
-            code = msRedirectCode(url, req.state);
-          } catch (err) {
-            e.preventDefault();
-            return finish(() => reject(err));
-          }
-          if (!code) return;
-          e.preventDefault();
-          finish(() => msFinishLogin(clientId, code, req.verifier).then(addAccount).then(resolve, reject));
-        };
-        popup.webContents.on('will-redirect', watch);
-        popup.webContents.on('will-navigate', watch);
-        popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-        popup.on('closed', () => finish(() => reject(new Error('Отменено'))));
-        signal.addEventListener('abort', () => finish(() => reject(new Error('Отменено'))));
-        popup.loadURL(req.url).catch(() => {}); // ошибки загрузки страницы видны в самом окне
-      }),
-    ),
   async removeAccount(id) {
     accounts = accounts.filter((a) => a.id !== id);
     await saveAccounts();
-    if (settings.selected === id) await saveSettings({ selected: accounts[0]?.id ?? null });
+    if (settings.selected === id) await saveSettings({ selected: supportedAccounts()[0]?.id ?? null });
   },
 
   // --- версии и экземпляры ---
@@ -291,13 +447,98 @@ const handlers = {
   },
   listScreenshots: (id) => instances.listScreenshots(ROOT, id),
   listWorlds: (id) => listWorlds(instances.gameDir(ROOT, id)),
+  multiCreate(id, port) {
+    return job('shizo-multi', async () => {
+      if (multiHost) throw new Error('Сначала закрой текущую комнату ShizoMulti');
+      if (!games.has(id)) throw new Error('Запусти Minecraft и открой мир для сети');
+      const relay = relayAddress();
+      const info = await createRoom(relay);
+      multiHost = { id, relay, info, close: hostRoom(relay, info, port) };
+      return multiStatus();
+    });
+  },
+  multiHostPort(port) {
+    if (!multiHost || !games.has(multiHost.id)) throw new Error('Запусти сборку комнаты и открой мир для сети');
+    const close = hostRoom(multiHost.relay, multiHost.info, port);
+    multiHost.close?.();
+    multiHost.close = close;
+    return multiStatus();
+  },
+  async multiJoin(code) {
+    return job('shizo-multi', async () => {
+      if (!config().multiEnabled) throw new Error('Включи ShizoMulti в настройках');
+      const { relay, code: key } = parseInvitation(code, config().multiRelay);
+      const connection = await joinRoom(relay, key);
+      multiGuest?.close();
+      multiGuest = connection;
+      return connection.address;
+    });
+  },
+  async checkMultiRelay(address) {
+    await checkRelay(address);
+    return true;
+  },
+  multiStop() {
+    if (jobs.has('shizo-multi') || (multiHost && jobs.has(multiHost.id))) throw new Error('Дождись завершения передачи');
+    multiHost?.close?.();
+    multiGuest?.close();
+    multiHost = multiGuest = null;
+  },
+  async exportMultiRelay() {
+    const result = await dialog.showSaveDialog(win, { defaultPath: 'ShizoMulti-VPS.zip', filters: [{ name: 'ZIP', extensions: ['zip'] }] });
+    if (result.canceled) return false;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shizo-vps-'));
+    try {
+      const script = app.isPackaged ? path.join(process.resourcesPath, 'multi-relay.mjs') : path.join(here, '../../tools/multi-relay.mjs');
+      const docs = app.isPackaged ? path.join(process.resourcesPath, 'SHIZOMULTI.md') : path.join(here, '../../docs/SHIZOMULTI.md');
+      await fs.copyFile(script, path.join(dir, 'multi-relay.mjs'));
+      await fs.copyFile(docs, path.join(dir, 'README.md'));
+      await zipFiles(result.filePath, dir, ['multi-relay.mjs', 'README.md']);
+    } finally { await fs.rm(dir, { recursive: true, force: true }); }
+    return true;
+  },
+  multiRelease(id, folder) {
+    if (multiHost?.id !== id) throw new Error('Выбери сборку, которой открыта комната');
+    if (games.has(id)) throw new Error('Сохрани мир и закрой Minecraft перед передачей');
+    const { relay, info } = multiHost;
+    const source = safeJoin(path.join(instances.gameDir(ROOT, id), 'saves'), folder);
+    return job(id, () => worldStaging(async (temporary) => {
+      await fs.access(path.join(source, 'level.dat'));
+      await fs.cp(source, path.join(temporary, 'world'), { recursive: true });
+      const archive = path.join(temporary, 'world.zip');
+      await zipFiles(archive, temporary, ['world']);
+      const code = await releaseWorld(relay, info, archive);
+      multiHost?.close?.();
+      multiHost = null;
+      return relayInvitation(relay, code);
+    }));
+  },
+  multiClaim(id, code) {
+    if (multiHost) throw new Error('Закрой текущую комнату перед приёмом другой');
+    if (games.has(id)) throw new Error('Закрой Minecraft перед приёмом мира');
+    if (!config().multiEnabled) throw new Error('Включи ShizoMulti в настройках');
+    const { relay, code: key, room } = parseInvitation(code, config().multiRelay);
+    const saves = path.join(instances.gameDir(ROOT, id), 'saves');
+    return job(id, () => worldStaging(async (temporary) => {
+      const archive = path.join(temporary, 'world.zip');
+      const extracted = path.join(temporary, 'world');
+      await downloadWorld(relay, key, archive);
+      await expandWorld(archive, extracted);
+      const folder = `ShizoMulti-${room}-${Date.now()}`;
+      await fs.mkdir(saves, { recursive: true });
+      await fs.rename(extracted, path.join(saves, folder));
+      const info = await claimWorld(relay, key);
+      multiHost = { id, relay, info, close: null };
+      return { folder, ...multiStatus() };
+    }, path.dirname(saves)));
+  },
   openWorld: (id, folder) => shell.openPath(worldDir(instances.gameDir(ROOT, id), folder)),
   async removeWorld(id, folder) {
     if (games.has(id)) throw new Error('Сначала закрой игру');
     await shell.trashItem(worldDir(instances.gameDir(ROOT, id), folder)); // в корзину — можно вернуть
   },
   listServers: (id) => listServers(instances.gameDir(ROOT, id)).then((l) => l.map(({ raw, ...s }) => s)),
-  pingServer: (address) => ping(String(address)),
+  pingServer: serverPing,
   async addServer(id, name, ip) {
     if (games.has(id)) throw new Error('Сначала закрой игру — она перезапишет список серверов при выходе');
     await addServer(instances.gameDir(ROOT, id), name, ip);
@@ -306,7 +547,49 @@ const handlers = {
     if (games.has(id)) throw new Error('Сначала закрой игру — она перезапишет список серверов при выходе');
     await removeServer(instances.gameDir(ROOT, id), ip);
   },
-  findJavas: () => findJavas(ROOT),
+  findJavas: scanJavas,
+  installJava(mc) {
+    return job('java', async (opts) => {
+      if (typeof mc !== 'string' || !(await versionList()).versions.some((version) => version.id === mc)) throw new Error('Выбери известную версию Minecraft');
+      return ensureJava(ROOT, await resolveVersion(ROOT, mc), opts);
+    });
+  },
+  async removeManagedJava(executable) {
+    if (games.size || jobs.size) throw new Error('Сначала закрой игры и дождись заданий');
+    const java = (await scanJavas()).find((candidate) => candidate.path === executable && candidate.source === 'ShizoLauncher');
+    if (!java || config().javaPath === executable) throw new Error('Удали привязку Java или выбери управляемую установку');
+    if ((await instances.listInstances(ROOT)).some((instance) => instance.javaPath === executable)) throw new Error('Эта Java настроена для одной из сборок');
+    const runtimeRoot = await fs.realpath(location(ROOT, 'runtimes'));
+    const actual = await fs.realpath(java.home);
+    const rel = path.relative(runtimeRoot, actual);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('Эта Java находится вне папки лаунчера');
+    await shell.trashItem(actual);
+  },
+  async testJava() {
+    const entry = config().javaPath;
+    if (!entry || !path.isAbsolute(entry)) throw new Error('Сначала выбери исполняемый файл Java');
+    const consoleJava = entry.toLowerCase().endsWith('javaw.exe') ? path.join(path.dirname(entry), 'java.exe') : entry;
+    const { stdout, stderr } = await promisify(execFile)(consoleJava, ['-version'], { timeout: 5000, windowsHide: true });
+    return stderr || stdout;
+  },
+  async pickTool(name) {
+    if (!['textEditor', 'worldEditor', 'profiler'].includes(name)) throw new Error('Неизвестный инструмент');
+    const result = await dialog.showOpenDialog(win, { properties: ['openFile'] });
+    if (result.canceled) return false;
+    await saveSettings({ [name]: result.filePaths[0] });
+    return true;
+  },
+  async openTool(name, id, folder) {
+    if (!['textEditor', 'worldEditor', 'profiler'].includes(name)) throw new Error('Неизвестный инструмент');
+    const executable = config()[name];
+    if (!executable || !path.isAbsolute(executable)) throw new Error('Сначала выбери инструмент в настройках');
+    if (name === 'worldEditor' && games.has(id)) throw new Error('Перед редактированием мира закрой игру');
+    const world = name === 'worldEditor' ? safeJoin(path.join(instances.gameDir(ROOT, id), 'saves'), folder) : null;
+    const args = name === 'textEditor' ? [settingsFile] : world ? [world] : [];
+    const child = spawn(executable, args, { stdio: 'ignore' });
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+    child.unref();
+  },
   memInfo: () => ({ total: Math.floor(os.totalmem() / 1048576), free: Math.floor(os.freemem() / 1048576) }),
   removeScreenshot: (id, file) => shell.trashItem(instances.screenshotFile(ROOT, id, file)), // в корзину, а не насовсем
   copyScreenshot: (id, file) => void clipboard.writeImage(nativeImage.createFromPath(instances.screenshotFile(ROOT, id, file))),
@@ -315,6 +598,19 @@ const handlers = {
     const dir = path.join(instances.gameDir(ROOT, id), 'logs');
     await fs.mkdir(dir, { recursive: true });
     await shell.openPath(dir);
+  },
+  previewGameLog(text) {
+    return redactLog(text);
+  },
+  async publishGameLog(text) {
+    const cfg = config();
+    if (cfg.logService !== 'mclogs') throw new Error('Сначала включи сервис журналов');
+    const content = redactLog(text).trim();
+    if (!content) throw new Error('Журнал пуст');
+    const base = (cfg.logServiceUrl || 'https://api.mclo.gs').replace(/\/+$/, '');
+    const reply = await postJson(`${base}/1/log`, { content, source: 'ShizoLauncher' }, { signal: AbortSignal.timeout(10000), redirect: 'error' });
+    if (!reply?.success || new URL(reply.url).protocol !== 'https:') throw new Error('Сервис не вернул ссылку на журнал');
+    return reply.url;
   },
 
   // --- оформление ---
@@ -350,7 +646,8 @@ const handlers = {
     if (disk != null) add('Место на диске', disk > 3072, `свободно ${(disk / 1024).toFixed(1)} ГБ`);
     if (cfg.javaPath) add('Своя Java', await fs.access(cfg.javaPath).then(() => true, () => false), cfg.javaPath);
     else add('Java', true, 'подбирается и скачивается автоматически');
-    add('Аккаунт', !!accounts.find((a) => a.id === cfg.selected), accounts.find((a) => a.id === cfg.selected)?.name ?? 'не выбран');
+    const selected = supportedAccounts().find((a) => a.id === cfg.selected);
+    add('Аккаунт', !!selected, selected?.name ?? 'не выбран');
     const urls = { ...HOSTS, ...(cfg.packUrl && { 'Сборка сервера': cfg.packUrl }) };
     await Promise.all(Object.entries(urls).map(async ([name, url]) => {
       const started = Date.now();
@@ -358,7 +655,7 @@ const handlers = {
       add(name, ok, ok ? `доступен, ${Date.now() - started} мс` : 'нет связи — проверь интернет или VPN/прокси');
     }));
     if (cfg.serverAddress) {
-      const s = await ping(cfg.serverAddress).catch(() => null);
+      const s = await serverPing(cfg.serverAddress).catch(() => null);
       add('Игровой сервер', !!s, s ? `${s.online} из ${s.max} игроков, пинг ${s.latency} мс` : 'не отвечает');
     }
     return out;
@@ -376,7 +673,7 @@ const handlers = {
   packStatus: () => packStatus(ROOT, config().packUrl),
 
   // Один повтор: единичный сбой сети не должен рисовать «сервер не отвечает»
-  ping: () => ping(config().serverAddress).catch(() => ping(config().serverAddress)),
+  ping: () => serverPing(config().serverAddress).catch(() => serverPing(config().serverAddress)),
 
   // --- игра ---
   // force — запустить, даже если проверка модов нашла проблемы
@@ -386,7 +683,7 @@ const handlers = {
     return job(id, async (opts) => {
       const cfg = config();
       if (cfg.autoJava === false && !cfg.javaPath) throw new Error('Автозагрузка Java выключена, а своя Java не указана — выбери её в настройках → Java');
-      let account = accounts.find((a) => a.id === cfg.selected);
+      let account = supportedAccounts().find((a) => a.id === cfg.selected);
       if (!account) throw new Error('Сначала добавь аккаунт');
       const tail = []; // хвост журнала для разбора причин вылета
       const log = (text) => {
@@ -419,19 +716,33 @@ const handlers = {
       // Свой скин офлайн-аккаунта: локальный сервер скинов живёт, пока идёт игра
       const localSkin = account.type === 'offline' ? await getLocalSkin(ROOT, account.id) : null;
       const skinServer = localSkin ? await startSkinServer(ROOT, { uuid: account.uuid.replace(/-/g, ''), name: account.name }, localSkin) : null;
-      account = await freshAccount(account, cfg);
+      account = await freshAccount(account);
       accounts = accounts.map((a) => (a.id === account.id ? account : a));
       await saveAccounts();
 
+      const instanceDir = instances.gameDir(ROOT, id);
+      const env = gameEnvironment(cfg.gameEnvironment);
+      const hookEnv = { ...process.env, ...env, INST_NAME: inst.name, INST_ID: id, INST_DIR: path.dirname(instanceDir), INST_MC_DIR: instanceDir };
       const child = await launch({
         ...opts,
         root: ROOT,
         versionId: await ensureLoader(ROOT, inst.mc, inst.loader, { ...opts, javaPath: inst.javaPath || cfg.javaPath }),
-        gameDir: instances.gameDir(ROOT, id),
+        gameDir: instanceDir,
         account,
         memory: inst.memory || cfg.memory,
         minMemory: Number(cfg.minMemory) || undefined,
-        jvmArgs: (inst.jvmArgs || cfg.jvmArgs).split(/\s+/).filter(Boolean),
+        jvmArgs: [
+          ...splitCommand(inst.jvmArgs || cfg.jvmArgs),
+          ...(cfg.glfwPath ? [`-Dorg.lwjgl.glfw.libname=${cfg.glfwPath}`] : []),
+          ...(cfg.openalPath ? [`-Dorg.lwjgl.openal.libname=${cfg.openalPath}`] : []),
+        ],
+        wrapper: cfg.gameWrapper,
+        env,
+        beforeSpawn: (java) => {
+          hookEnv.INST_JAVA = java;
+          return runHook(cfg.preLaunch, { cwd: instanceDir, env: hookEnv, signal: opts.signal });
+        },
+        resolveArgs: (input) => runRust('minecraft-args', [], { input, signal: opts.signal }),
         width: cfg.gameWidth || undefined,
         height: cfg.gameHeight || undefined,
         fullscreen: !!cfg.gameFullscreen,
@@ -447,18 +758,32 @@ const handlers = {
         throw e;
       });
       games.set(id, child);
+      let stopScreenshots;
+      if (cfg.copyGameScreenshots) watchScreenshots(id).then((stop) => {
+        if (games.get(id) === child) stopScreenshots = stop;
+        else stop();
+      }).catch(() => {});
       if (cfg.onLaunch === 'minimize') win?.minimize();
       else if (cfg.onLaunch === 'hide') win?.hide();
       let presence = null;
       const started = Date.now();
       const ended = (code) => {
+        if (!games.delete(id)) return;
+        stopScreenshots?.();
         presence?.stop();
         skinServer?.close();
+        if (multiHost?.id === id && multiHost.close) {
+          multiHost.close();
+          multiHost.close = null;
+        }
         if (cfg.onLaunch === 'hide' && !games.size) showWindow(); // игра закрылась — лаунчер возвращается
         // Время в игре для «Обзора»: сессии короче минуты (вылет на загрузке) не считаем
         const played = Date.now() - started;
-        if (played > 60_000) instances.getInstance(ROOT, id).then((x) => x && instances.updateInstance(ROOT, id, { playTime: (x.playTime ?? 0) + played })).catch(() => {});
-        if (games.delete(id)) send('game', { id, running: false, code, problems: code ? diagnose(tail.join('')) : [] });
+        if (cfg.trackPlayTime && played > 60_000) instances.getInstance(ROOT, id).then((x) => x && instances.updateInstance(ROOT, id, { playTime: (x.playTime ?? 0) + played })).catch(() => {});
+        send('game', { id, running: false, code, problems: code ? diagnose(tail.join('')) : [] });
+        runHook(cfg.postExit, { cwd: instanceDir, env: hookEnv }).catch((e) => log(e.message)).finally(() => {
+          if (cfg.exitAfterGame && !games.size && !jobs.size) app.quit();
+        });
       };
       child.on('error', (e) => {
         log(`[лаунчер] Не удалось запустить Java: ${e.message}\n`);
@@ -513,6 +838,9 @@ const handlers = {
     });
   },
   listBackups: (id) => listBackups(ROOT, id),
+  removeBackup(id, name) {
+    return job(id, () => removeBackup(ROOT, id, name, (folder) => shell.trashItem(folder)));
+  },
   makeBackup: (id) => makeBackup(ROOT, id, 'вручную'),
   restoreBackup(id, name) {
     if (games.has(id) || jobs.has(id)) throw new Error('Сначала закрой игру');
@@ -555,10 +883,39 @@ const handlers = {
     return job('import-instance', (opts) => importInstance(ROOT, src, opts));
   },
   async importArchive() {
-    const r = await dialog.showOpenDialog(win, { title: 'Архив сборки', filters: [{ name: 'Сборки (.mrpack, .zip)', extensions: ['mrpack', 'zip'] }], properties: ['openFile'] });
+    const r = await dialog.showOpenDialog(win, { title: 'Архив сборки', defaultPath: location(ROOT, 'downloads', app.getPath('downloads')), filters: [{ name: 'Сборки (.mrpack, .zip)', extensions: ['mrpack', 'zip'] }], properties: ['openFile'] });
     if (r.canceled) return null;
     const file = r.filePaths[0];
     return job('import-instance', async (opts) => (/\.mrpack$/i.test(file) ? { inst: await modrinth.installMrpack(ROOT, file, opts), failed: [] } : importArchive(ROOT, file, opts)));
+  },
+  async installLocalMods(id) {
+    if (!(await instances.getInstance(ROOT, id))) throw new Error('Экземпляр не найден');
+    const result = await dialog.showOpenDialog(win, { title: 'Файлы модов', defaultPath: location(ROOT, 'mods'), filters: [{ name: 'Minecraft mods', extensions: ['jar'] }], properties: ['openFile', 'multiSelections'] });
+    if (result.canceled) return [];
+    return job(id, async () => {
+      if (games.has(id)) throw new Error('Сначала закрой игру');
+      const cfg = config();
+      const dir = path.join(instances.gameDir(ROOT, id), 'mods');
+      const valid = [];
+      for (const source of result.filePaths) {
+        const name = path.basename(source);
+        if (!/\.jar$/i.test(name)) throw new Error('Выбери файлы модов JAR');
+        if (cfg.validateLocalMods) {
+          if ((await fs.stat(source)).size > 256 * 1024 * 1024) throw new Error(`Мод слишком большой для проверки: ${name}`);
+          if (!(await readMod(await fs.readFile(source)))) throw new Error(`Метаданные мода не найдены: ${name}`);
+        }
+        valid.push({ source, name, dest: safeJoin(dir, name) });
+      }
+      await fs.mkdir(dir, { recursive: true });
+      const installed = [];
+      for (const { source, name, dest } of valid) {
+        if (path.resolve(source) === path.resolve(dest)) continue;
+        await fs.copyFile(source, dest, fsConstants.COPYFILE_EXCL);
+        if (cfg.moveLocalMods) await shell.trashItem(source);
+        installed.push(name);
+      }
+      return installed;
+    });
   },
   async exportInstance(id, format, withWorlds) {
     const inst = await instances.getInstance(ROOT, id);
@@ -566,7 +923,7 @@ const handlers = {
     const ext = format === 'prism' ? 'zip' : 'mrpack';
     const r = await dialog.showSaveDialog(win, {
       title: format === 'prism' ? 'Экспорт для Prism / MultiMC' : 'Экспорт в Modrinth (.mrpack)',
-      defaultPath: path.join(app.getPath('downloads'), `${inst.name.replace(/[\\/:*?"<>|]/g, '_')}.${ext}`),
+      defaultPath: path.join(location(ROOT, 'downloads', app.getPath('downloads')), `${inst.name.replace(/[\\/:*?"<>|]/g, '_')}.${ext}`),
       filters: [{ name: format === 'prism' ? 'Архив Prism' : 'Модпак Modrinth', extensions: [ext] }],
     });
     if (r.canceled) return null;
@@ -575,13 +932,14 @@ const handlers = {
     return out;
   },
   async pickIcon(id) {
-    const r = await dialog.showOpenDialog(win, { title: 'Иконка сборки', filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }], properties: ['openFile'] });
+    const r = await dialog.showOpenDialog(win, { title: 'Иконка сборки', defaultPath: location(ROOT, 'icons'), filters: [{ name: 'Картинки', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif'] }], properties: ['openFile'] });
     return r.canceled ? null : instances.setIcon(ROOT, id, r.filePaths[0]);
   },
   resetIcon: (id) => instances.setIcon(ROOT, id, null),
   setGroup: (id, group) => instances.updateInstance(ROOT, id, { group: String(group ?? '').trim().slice(0, 30) || null }),
   // Ярлык на рабочем столе: запускает лаунчер сразу с игрой в этой сборке
   async makeShortcut(id) {
+    if (process.platform !== 'win32') throw new Error('Создание ярлыков сборок доступно в Windows');
     const inst = id === PACK_ID ? { name: config().serverName, icon: null, ...(await instances.getInstance(ROOT, id)) } : await instances.getInstance(ROOT, id);
     if (!inst) throw new Error('Экземпляр не найден');
     const file = path.join(app.getPath('desktop'), `${inst.name.replace(/[\\/:*?"<>|]/g, '_')}.lnk`);
@@ -597,7 +955,7 @@ const handlers = {
 
   // --- свой скин офлайн-аккаунта ---
   async pickSkin(accId, slim) {
-    if (!accounts.some((a) => a.id === accId && a.type === 'offline')) throw new Error('Свой скин ставится офлайн-аккаунту. Ely.by и Microsoft меняют скин у себя на сайте.');
+    if (!accounts.some((a) => a.id === accId && a.type === 'offline')) throw new Error('Свой скин ставится офлайн-аккаунту. Ely.by и другие серверы меняют скин у себя на сайте.');
     const r = await dialog.showOpenDialog(win, { title: 'Скин (PNG 64×64)', filters: [{ name: 'Скин', extensions: ['png'] }], properties: ['openFile'] });
     if (r.canceled) return false;
     await setLocalSkin(ROOT, accId, r.filePaths[0], slim);
@@ -609,12 +967,21 @@ const handlers = {
     skins.delete(accId);
   },
   instanceStats: (id) => instances.instanceStats(ROOT, id),
+  async diskUsage(id) {
+    if (!(await instances.getInstance(ROOT, id))) throw new Error('Экземпляр не найден');
+    const dir = instances.gameDir(ROOT, id);
+    const usage = await runRust('disk-usage', [ROOT, dir, location(ROOT, 'runtimes')]);
+    if (!usage) return diskUsage(ROOT, dir);
+    const labels = new Map([...GAME, ...SHARED, ['other', 'Прочее']]);
+    for (const entry of [...usage.game, ...usage.shared]) entry.label = labels.get(entry.key) ?? entry.key;
+    return usage;
+  },
 
   // --- очередь модов и починка по кнопке из проверки модов ---
   installMany(id, items) {
     if (!Array.isArray(items) || !items.length) throw new Error('Очередь пуста');
     if (games.has(id)) throw new Error('Сначала закрой игру');
-    return job(`queue:${id}`, (opts) => modrinth.installMany(ROOT, id, items.slice(0, 50).map((x) => ({ projectId: String(x.projectId), type: x.type, title: String(x.title ?? '') })), opts));
+    return job(`queue:${id}`, (opts) => modrinth.installMany(ROOT, id, items.slice(0, 50).map((x) => ({ projectId: String(x.projectId), type: x.type, title: String(x.title ?? '') })), { ...opts, deps: config().autoDependencies }));
   },
   // actions — из проверки модов: { type: 'remove', files } или { type: 'deps', ids }
   fixMods(id, actions) {
@@ -648,7 +1015,7 @@ const handlers = {
 
   // --- Modrinth ---
   search: (params) => modrinth.search(params),
-  contentInfo: (id) => modrinth.contentInfo(ROOT, id),
+  contentInfo: (id) => config().trackModMetadata ? modrinth.contentInfo(ROOT, id) : instances.listContent(ROOT, id, 'mods'),
   modVersions: (id, projectId, type) => modrinth.listVersions(ROOT, id, projectId, type),
   planInstall: (id, projectId, type) => modrinth.planInstall(ROOT, id, projectId, type),
   installVersion(id, versionId, replace, kind) {
@@ -662,11 +1029,22 @@ const handlers = {
   },
 
   // --- обновление самого лаунчера ---
-  checkUpdate: () => checkUpdate(config().updateRepo, app.getVersion()),
+  async importLauncherUpdatePolicy() {
+    const r = await dialog.showOpenDialog(win, { filters: [{ name: 'Очередь обновлений', extensions: ['json'] }], properties: ['openFile'] });
+    if (r.canceled) return false;
+    const file = r.filePaths[0];
+    if ((await fs.stat(file)).size > 4096) throw new Error('Файл очереди слишком большой');
+    const policy = launcherUpdatePolicy(JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, '')));
+    await writeJson(path.join(ROOT, 'launcher-updates.json'), policy);
+    return true;
+  },
+  removeLauncherUpdatePolicy: () => fs.rm(path.join(ROOT, 'launcher-updates.json'), { force: true }),
+  checkUpdate: getLauncherUpdate,
   installUpdate() {
+    if (process.platform !== 'win32') throw new Error('Установи новую версию из Linux-пакета');
     if (games.size) throw new Error('Сначала закрой игру');
     return job('update', async (opts) => {
-      const info = await checkUpdate(config().updateRepo, app.getVersion());
+      const info = await getLauncherUpdate();
       if (!info) throw new Error('Обновление уже не нужно');
       const file = await downloadUpdate(info, path.join(ROOT, 'updates'), { ...opts, onProgress: (p) => opts.onProgress({ ...p, label: `Обновление ${info.version}` }) });
       await applyUpdate(file);
@@ -676,7 +1054,7 @@ const handlers = {
   installProject: (id, projectId, type) =>
     job(`mod:${projectId}`, async (opts) => {
       const extra = type === 'shader' ? await modrinth.ensureShaderLoader(ROOT, id, opts) : null;
-      return { files: await modrinth.installProject(ROOT, id, projectId, type, opts), extra };
+      return { files: await modrinth.installProject(ROOT, id, projectId, type, { ...opts, deps: config().autoDependencies }), extra };
     }),
   installModpack: (projectId) => job('modpack', (opts) => modrinth.installModpackProject(ROOT, projectId, opts)),
   async importMrpack() {
@@ -693,7 +1071,10 @@ const handlers = {
   },
 };
 
-ipcMain.handle('api', (_event, name, ...args) => {
+ipcMain.handle('api', ({ sender, senderFrame }, name, ...args) => {
+  if (sender !== win?.webContents || !senderFrame || senderFrame !== sender.mainFrame || senderFrame.url !== rendererUrl) {
+    throw new Error('Запрос разрешён только из главного окна лаунчера');
+  }
   if (!Object.hasOwn(handlers, name)) throw new Error(`Неизвестный метод: ${name}`);
   return handlers[name](...args);
 });
@@ -710,17 +1091,43 @@ app.on('second-instance', (_e, argv) => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   quitting = true;
+  multiHost?.close?.();
+  multiGuest?.close();
 });
 
 app.whenReady().then(async () => {
-  settings = await readJson(settingsFile, {});
+  settings = await readJson(settingsFile) ?? {};
+  const version = app.getVersion();
+  const chooseAppearance = !process.argv.includes('--updated') && settings.setupComplete !== true
+    && (freshProfile || settings.appearanceSetupVersion === version);
+  settings.setupComplete = !chooseAppearance;
+  const migratedAppearance = migrateAppearance(settings);
+  const previousSetupVersion = settings.appearanceSetupVersion;
+  if (chooseAppearance && settings.appearanceSetupVersion !== version) {
+    settings.appearanceSetupVersion = version;
+  } else if (!chooseAppearance && 'appearanceSetupVersion' in settings) {
+    delete settings.appearanceSetupVersion;
+  }
+  if (migratedAppearance || previousSetupVersion !== settings.appearanceSetupVersion) {
+    await writeJson(settingsFile, settings);
+  }
+  setLocations(ROOT, config().directories);
+  applyNetworkSettings(config());
+  await session.defaultSession.setProxy(proxyConfig(config())).catch(() => session.defaultSession.setProxy({ mode: 'system' }));
   for (const k of ADMIN_ONLY) delete settings[k]; // старые ручные адреса больше не перебивают настройки сервера
   accounts = await loadAccounts();
+  if (!supportedAccounts().some((account) => account.id === settings.selected)) settings.selected = supportedAccounts()[0]?.id ?? null;
+  try {
+    if (await safeStorage.isAsyncEncryptionAvailable()) {
+      const { result } = await safeStorage.decryptStringAsync(await fs.readFile(proxyCredentialsFile));
+      proxyCredentials = JSON.parse(result);
+    }
+  } catch { /* Missing or unreadable local credentials. */ }
   Menu.setApplicationMenu(null);
-  app.setAppUserModelId('ru.shizostan.launcher'); // то же, что appId установщика — иначе Windows не покажет уведомления
+  if (process.platform === 'win32') app.setAppUserModelId('ru.shizostan.launcher');
   if (config().autostart) setAutostart(true); // путь к exe мог смениться после переустановки
   // Окно загрузки, как у Discord: проверяет обновление и ставит его до того, как откроется лаунчер
-  const splash = !hiddenStart && config().splash !== false ? await openSplash() : null;
+  const splash = !chooseAppearance && !hiddenStart && config().splash !== false ? await openSplash() : null;
   if (splash && (await startupUpdate(splash))) return; // обновление ставится, лаунчер перезапустится сам
   splashStatus(splash, 'Запускаю…');
   win = new BrowserWindow({
@@ -746,7 +1153,8 @@ app.whenReady().then(async () => {
         : url.hostname === 'bg' && /^background\.(png|jpe?g|webp|gif|mp4|webm)$/.test(parts[0]) ? path.join(ROOT, parts[0])
         : null;
       if (!file) throw new Error('нет такого ресурса');
-      return await net.fetch(pathToFileURL(file).href);
+      const range = req.headers.get('range');
+      return await net.fetch(pathToFileURL(file).href, range ? { headers: { Range: range } } : undefined);
     } catch {
       return new Response('', { status: 404 });
     }
@@ -766,7 +1174,7 @@ app.whenReady().then(async () => {
     win.hide();
   });
   updateTray();
-  await win.loadFile(path.join(here, '../renderer/index.html'));
+  await win.loadFile(rendererFile);
   if (pendingLaunch) setTimeout(() => send('navigate', { launch: pendingLaunch }), 1500); // окно уже загружено
   setTimeout(() => checkNews().catch(() => {}), 15_000);
   setInterval(() => checkNews().catch(() => {}), 10 * 60_000);
@@ -793,7 +1201,7 @@ const scaleOf = (v) => Math.min(1.5, Math.max(0.75, (Number(v) || 100) / 100));
 // PowerShell без консоли молча завершается. wscript — оконная программа, ей консоль не нужна.
 async function applyUpdate(file) {
   const helper = path.join(path.dirname(file), 'finish-update.js');
-  const js = `var sh = new ActiveXObject('WScript.Shell');\nsh.Run(${JSON.stringify(`"${file}" /S`)}, 0, true);\nsh.Run(${JSON.stringify(`"${process.execPath}"`)}, 1, false);\n`;
+  const js = `var sh = new ActiveXObject('WScript.Shell');\nvar status = sh.Run(${JSON.stringify(`"${file}" /S`)}, 0, true);\nif (status !== 0) sh.Popup("ShizoLauncher setup failed (" + status + ").", 0, "ShizoLauncher", 16);\nsh.Run(${JSON.stringify(`"${process.execPath}" --updated`)}, 1, false);\n`;
   await fs.writeFile(helper, '\ufeff' + js, 'utf16le'); // UTF-16 с BOM: путь может быть на русском
   spawn('wscript.exe', ['//B', '//Nologo', helper], { detached: true, stdio: 'ignore', windowsHide: true }).on('error', () => {}).unref();
   setTimeout(() => app.quit(), 500);
@@ -822,12 +1230,13 @@ function splashStatus(splash, status, detail = '', progress = null, ver) {
 
 // -> true, если обновление скачано и уже ставится (лаунчер закроется и откроется новым)
 async function startupUpdate(splash) {
+  if (process.platform !== 'win32' || process.argv.includes('--updated')) return false;
   const started = Date.now();
   splashStatus(splash, 'Проверяю обновления…');
   const cfg = config();
   // В режиме разработки (electron .) ставить нечего; долго не ждём — без сети лаунчер должен открываться быстро
-  const info = app.isPackaged && cfg.autoUpdate !== false
-    ? await Promise.race([checkUpdate(cfg.updateRepo, app.getVersion()).catch(() => null), new Promise((r) => setTimeout(() => r(null), 7000))])
+  const info = app.isPackaged && cfg.launcherChecks !== false && cfg.autoUpdate !== false
+    ? await Promise.race([getLauncherUpdate().catch(() => null), new Promise((r) => setTimeout(() => r(null), 7000))])
     : null;
   if (info) {
     try {

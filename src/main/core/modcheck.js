@@ -21,11 +21,14 @@ export function zipEntries(buf) {
   return out;
 }
 
-export function zipRead(buf, entry) {
+export function zipRead(buf, entry, maxOutputLength) {
   const start = entry.local + 30 + buf.readUInt16LE(entry.local + 26) + buf.readUInt16LE(entry.local + 28);
   const data = buf.subarray(start, start + entry.size);
-  if (entry.method === 0) return data;
-  if (entry.method === 8) return zlib.inflateRawSync(data);
+  if (entry.method === 0) {
+    if (maxOutputLength != null && data.length > maxOutputLength) throw new Error('Файл в архиве слишком большой');
+    return data;
+  }
+  if (entry.method === 8) return zlib.inflateRawSync(data, maxOutputLength == null ? undefined : { maxOutputLength });
   throw new Error('Неизвестное сжатие');
 }
 

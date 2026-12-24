@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInstance, gameDir, getInstance, removeInstance } from './instances.js';
 import { postJson, rawFetch, readJson, safeJoin, unzip, zipFiles } from './net.js';
+import { curseForgeManifest } from './curseforge.js';
 
 const exists = (p) => fs.access(p).then(() => true, () => false);
 const subdirs = async (dir) => (await fs.readdir(dir, { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory()).map((d) => d.name);
@@ -140,14 +141,13 @@ export async function importArchive(root, file, { signal, onProgress } = {}) {
       await copyGame(prism.game, gameDir(root, inst.id), onProgress);
       return { inst, failed: [] };
     }
-    const m = await readJson(path.join(top, 'manifest.json'));
-    if (!m?.minecraft?.version || !Array.isArray(m.files)) throw new Error('Не понял формат архива: нужен модпак CurseForge, экспорт Prism/MultiMC или .mrpack');
-    const primary = m.minecraft.modLoaders?.find((l) => l.primary) ?? m.minecraft.modLoaders?.[0];
-    inst = await createInstance(root, { name: m.name || 'Модпак CurseForge', mc: m.minecraft.version, loader: parseLoader(primary?.id), importedFrom: 'CurseForge' });
+    const m = curseForgeManifest(await readJson(path.join(top, 'manifest.json')));
+    const overrides = safeJoin(top, m.overrides);
+    inst = await createInstance(root, { name: m.name || 'Модпак CurseForge', mc: m.minecraft, loader: parseLoader(m.loader), importedFrom: 'CurseForge' });
     const dir = gameDir(root, inst.id);
     await fs.mkdir(path.join(dir, 'mods'), { recursive: true });
     const failed = [];
-    const files = m.files.filter((f) => f.required !== false);
+    const files = m.files;
     for (const [n, f] of files.entries()) {
       onProgress?.({ label: 'Моды CurseForge', files: n, totalFiles: files.length, bytes: 0, totalBytes: 0 });
       await curseDownload(f.projectID, f.fileID, path.join(dir, 'mods'), signal).catch((e) => {
@@ -155,7 +155,7 @@ export async function importArchive(root, file, { signal, onProgress } = {}) {
         failed.push(`${f.projectID}/${f.fileID}`);
       });
     }
-    await fs.cp(path.join(top, m.overrides || 'overrides'), dir, { recursive: true }).catch((e) => {
+    await fs.cp(overrides, dir, { recursive: true }).catch((e) => {
       if (e.code !== 'ENOENT') throw e;
     });
     return { inst, failed };

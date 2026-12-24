@@ -3,6 +3,7 @@
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
 const dlg = $('#dlg');
+const appearanceSetup = $('#appearance-setup');
 
 let S; // состояние из главного процесса
 let tab = 'home'; // home | mods | packs | accounts | settings
@@ -45,6 +46,13 @@ const unreadDev = () => {
 };
 
 const THEMES = { sunset: 'Закат', night: 'Ночь', forest: 'Лес', ember: 'Огонь', mono: 'Графит' };
+const APPEARANCES = {
+  modern: 'ShizoLauncher',
+  classic: 'Prism · классическая сетка',
+};
+const t = (text) => S?.config.language === 'en' ? (window.shizoEnglish.get(text) ?? text) : text;
+const locale = () => S?.config.language === 'en' ? 'en-US' : 'ru-RU';
+const localized = (ru, en) => S?.config.language === 'en' ? en : ru;
 const SORTS = { relevance: 'По релевантности', downloads: 'По загрузкам', follows: 'По подписчикам', newest: 'Сначала новые', updated: 'Недавно обновлённые' };
 const CATEGORIES = { '': 'Все категории', optimization: 'Оптимизация', adventure: 'Приключения', decoration: 'Декор', equipment: 'Снаряжение', food: 'Еда', magic: 'Магия', mobs: 'Мобы', storage: 'Хранение', technology: 'Технологии', transportation: 'Транспорт', utility: 'Утилиты', worldgen: 'Генерация мира', library: 'Библиотеки' };
 
@@ -74,7 +82,7 @@ const ICONS = {
 const KIND = { mods: 'Моды', resourcepacks: 'Ресурспаки', shaderpacks: 'Шейдеры' };
 const option = (map, value) => Object.entries(map).map(([v, label]) => h('option', { value: v, selected: v === value }, label));
 const TYPE_KIND = { mod: 'mods', resourcepack: 'resourcepacks', shader: 'shaderpacks' };
-const ACCOUNT = { microsoft: 'Microsoft', ely: 'Ely.by', offline: 'Офлайн' };
+const ACCOUNT = { ely: 'Ely.by', offline: 'Офлайн' };
 const accountLabel = (a) => (a.type === 'custom' ? a.serverName || 'Свой сервер' : ACCOUNT[a.type]);
 const LOADER = { fabric: 'Fabric', quilt: 'Quilt', neoforge: 'NeoForge', forge: 'Forge' };
 
@@ -85,10 +93,10 @@ function h(spec, attrs, ...kids) {
   if (cls.length) el.className = cls.join(' ');
   for (const [k, v] of Object.entries(attrs ?? {})) {
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k in el) el[k] = v;
-    else if (v != null && v !== false) el.setAttribute(k, v);
+    else if (k in el) el[k] = ['title', 'placeholder'].includes(k) ? t(v) : v;
+    else if (v != null && v !== false) el.setAttribute(k, k.startsWith('aria-') ? t(v) : v);
   }
-  el.append(...kids.flat(Infinity).filter((x) => x != null && x !== false));
+  el.append(...kids.flat(Infinity).filter((x) => x != null && x !== false).map((x) => typeof x === 'string' ? t(x) : x));
   return el;
 }
 
@@ -133,7 +141,7 @@ function toast(text, bad) {
 }
 
 const compact = new Intl.NumberFormat('ru', { notation: 'compact' });
-const mb = (bytes) => `${(bytes / 1048576).toFixed(1)} МБ`;
+const mb = (bytes) => `${(bytes / 1048576).toLocaleString(locale(), { maximumFractionDigits: 1 })} ${localized('МБ', 'MB')}`;
 const loaderLabel = (i) => (i.loader ? `${LOADER[i.loader.type] ?? i.loader.type} ${i.loader.version ?? ''}`.trim() : 'Vanilla');
 
 // Сборку сервера игрок может убрать из списка (настройка «Показывать сборку сервера»)
@@ -175,12 +183,19 @@ const account = () => S.accounts.find((a) => a.id === S.config.selected);
 function applyStyle() {
   const c = S.config;
   const root = document.documentElement;
-  root.dataset.theme = THEMES[c.theme] ? c.theme : 'sunset';
+  root.lang = c.language === 'en' ? 'en' : 'ru';
+  $('#side-label').textContent = t('Сборки');
+  $('#add').title = t('Новый экземпляр');
+  $('#add').setAttribute('aria-label', t('Новый экземпляр'));
+  $('#tabs').setAttribute('aria-label', t('Разделы'));
+  const palette = c.theme;
+  const accent = c.accent;
+  root.dataset.theme = THEMES[palette] ? palette : 'sunset';
   for (const v of ['--pink', '--violet', '--grad']) root.style.removeProperty(v);
-  if (/^#[0-9a-f]{6}$/i.test(c.accent)) {
-    root.style.setProperty('--pink', c.accent);
-    root.style.setProperty('--violet', c.accent);
-    root.style.setProperty('--grad', `linear-gradient(180deg, ${c.accent}, color-mix(in srgb, ${c.accent} 62%, #000))`);
+  if (/^#[0-9a-f]{6}$/i.test(accent)) {
+    root.style.setProperty('--pink', accent);
+    root.style.setProperty('--violet', accent);
+    root.style.setProperty('--grad', `linear-gradient(180deg, ${accent}, color-mix(in srgb, ${accent} 62%, #000))`);
   }
   const bg = $('#bgimg');
   const video = $('#bgvideo');
@@ -189,7 +204,7 @@ function applyStyle() {
   // Без своего фона — живой фон лаунчера; если «Живой фон» выключен — его неподвижный кадр
   const src = own ? (isVideo ? own : '') : c.liveBg !== false && !c.calm ? 'assets/bg.webm' : '';
   bg.style.backgroundImage = own && !isVideo ? `url("${own}")` : !src ? 'url("assets/bg-poster.jpg")' : '';
-  if (video.getAttribute('src') !== src) {
+  if ((video.getAttribute('src') ?? '') !== src) {
     if (src) video.setAttribute('src', src);
     else video.removeAttribute('src');
     video.load();
@@ -207,6 +222,106 @@ async function refresh() {
   S = await call('state');
   applyStyle();
   render();
+}
+
+function appearanceCards(selected, choose) {
+  const colors = [['#25152e', '#e86bb1'], ['#171c29', '#8e9fcf']];
+  return h('div.appearance-grid', {}, Object.entries(APPEARANCES).map(([id, label], index) => {
+    const [bg, accent] = colors[index];
+    return h('button.appearance-card', {
+      type: 'button', 'data-appearance': id, 'aria-pressed': String(selected === id), onclick: () => choose(id),
+    }, h('span.appearance-swatch', { style: `--swatch-bg:${bg};--swatch-color:${accent}`, 'aria-hidden': 'true' }, h('i'), h('i')), h('span', {}, label));
+  }));
+}
+
+function firstRun() {
+  let appearance = S.config.uiMode;
+  const language = h('select', { onchange: translate }, option({ ru: 'Русский', en: 'English' }, S.config.language));
+  const title = h('h2', { id: 'appearance-setup-title' });
+  const hint = h('p.muted');
+  const languageLabel = h('span');
+  const importSummary = h('summary');
+  const importHint = h('p.muted');
+  const found = h('div.rows.scroll');
+  const status = h('p.muted', { role: 'status' });
+  let statusMessage = '';
+  let statusError = '';
+  const selected = new Set();
+  const imported = new Set();
+  const cards = appearanceCards(appearance, (id) => {
+    appearance = id;
+    for (const card of cards.children) card.setAttribute('aria-pressed', String(card.dataset.appearance === id));
+  });
+  const search = h('button.btn', { type: 'button', onclick: async () => {
+    busy(true);
+    try {
+      setStatus('Ищу сборки на компьютере…');
+      const sources = await call('instanceSources');
+      selected.clear();
+      fill(found, sources.map(({ index, name, launcher }) => h('label.check', {},
+        h('input', { type: 'checkbox', value: index, onchange: (e) => e.target.checked ? selected.add(index) : selected.delete(index) }),
+        `${name} · ${launcher}`)));
+      setStatus(sources.length ? 'Выбери сборки для переноса.' : 'Сборки не найдены.');
+    } catch (error) {
+      setStatus('', error.message);
+    } finally {
+      busy(false);
+    }
+  } });
+  const confirm = h('button.btn.primary', { id: 'confirm-appearance', type: 'button', onclick: async () => {
+    busy(true);
+    try {
+      for (const index of selected) {
+        setStatus('Переношу сборки…');
+        await call('importInstance', index);
+        imported.add(index);
+        selected.delete(index);
+      }
+      await call('setSettings', { uiMode: appearance, language: language.value, setupComplete: true });
+      await refresh();
+      appearanceSetup.close();
+      document.body.classList.remove('booting');
+      startLauncher();
+    } catch (error) {
+      setStatus('', error.message);
+    } finally {
+      busy(false);
+    }
+  } });
+  appearanceSetup.replaceChildren(h('div.stack', {},
+    h('div.setup-heading', {}, title, h('label.field', {}, languageLabel, language)),
+    hint, cards,
+    h('details.setup-import', {}, importSummary, importHint, search, found),
+    status,
+    h('div.actions', {}, confirm),
+  ));
+  translate();
+  appearanceSetup.showModal();
+
+  function busy(value) {
+    confirm.disabled = language.disabled = value;
+    search.disabled = value || imported.size > 0;
+    for (const card of cards.children) card.disabled = value;
+    for (const input of found.querySelectorAll('input')) input.disabled = value || imported.has(Number(input.value));
+  }
+  function translate() {
+    const label = (message) => language.value === 'en' ? (window.shizoEnglish.get(message) ?? message) : message;
+    appearanceSetup.lang = language.value;
+    title.textContent = label('Выбери оформление');
+    hint.textContent = label('Оформление можно изменить в настройках.');
+    languageLabel.textContent = label('Язык');
+    importSummary.textContent = label('Перенести сборки из другого лаунчера');
+    importHint.textContent = label('Можно перенести сборки из других лаунчеров или пропустить этот шаг.');
+    search.textContent = label('Найти сборки');
+    confirm.textContent = label('Открыть лаунчер');
+    for (const card of cards.children) card.lastElementChild.textContent = label(APPEARANCES[card.dataset.appearance]);
+    status.textContent = statusError || (statusMessage ? label(statusMessage) : '');
+  }
+  function setStatus(message, error = '') {
+    statusMessage = message;
+    statusError = error;
+    translate();
+  }
 }
 
 async function loadRemote() {
@@ -269,8 +384,6 @@ function avatar(acc) {
     const face = h('div.face');
     face.style.backgroundImage = `url("https://skinsystem.ely.by/skins/${encodeURIComponent(acc.name)}.png")`;
     el.append(face);
-  } else if (acc?.type === 'microsoft') {
-    el.append(h('img', { src: `https://mc-heads.net/avatar/${acc.uuid}/72`, alt: '', onerror: (e) => e.target.remove() }));
   }
   return el;
 }
@@ -305,31 +418,45 @@ function instStatus(i) {
   if (S.busy.includes(i.id)) return ['warn', 'Установка…'];
   if (!i.isPack) return ['', `${i.mc} · ${loaderLabel(i)}`];
   if (i.virtual) return ['', pack?.configured === false ? 'Не настроена' : 'Не установлена'];
-  if (pack?.updateAvailable) return ['warn', `Обновление ${pack.latest}`];
-  return ['ok', `Сборка ${i.pack?.version ?? ''}`];
+  if (pack?.updateAvailable) return ['warn', `${t('Обновление')} ${pack.latest}`];
+  return ['ok', `${t('Сборка')} ${i.pack?.version ?? ''}`];
 }
 
 function renderSide() {
   const active = cur()?.id;
   const collapsed = new Set(S.config.collapsedGroups ?? []);
+  const strip = $('#inst-list');
+  const focused = strip.contains(document.activeElement) ? document.activeElement : null;
   const item = (i) => {
     const [dot, text] = instStatus(i);
-    return h(`button.inst${i.id === active && tab === 'home' ? '.on' : ''}`, { onclick: () => select(i.id) }, tile(i), h('span', {}, h('b', {}, i.name), h('small', {}, h(`i.dot${dot ? '.' + dot : ''}`), text)));
+    const selected = i.id === active && tab === 'home';
+    return h(`button.inst${selected ? '.on' : ''}`, {
+      'data-instance': i.id, 'aria-current': selected ? 'true' : null,
+      title: i.name, onclick: () => select(i.id),
+    }, tile(i), h('span', {}, h('b', {}, i.name), h('small', {}, h(`i.dot${dot ? '.' + dot : ''}`), text)));
   };
-  $('#inst-list').replaceChildren(
-    ...grouped().flatMap(([g, list]) => (g
-      ? [h('button.group-head', { 'aria-expanded': String(!collapsed.has(g)), onclick: () => toggleGroup(g) }, h('span.chev', {}, collapsed.has(g) ? '▸' : '▾'), g, h('small', {}, String(list.length))), ...(collapsed.has(g) ? [] : list.map(item))]
-      : list.map(item))),
-  );
+  strip.replaceChildren(...grouped().flatMap(([g, list]) => {
+    if (!g) return list.map(item);
+    const open = !collapsed.has(g);
+    const heading = h('button.group-head', { 'data-group': g, 'aria-expanded': String(open), onclick: () => toggleGroup(g) },
+      h('span.chev', { 'aria-hidden': 'true' }, open ? '▾' : '▸'), h('span.group-name', {}, g), h('small', {}, String(list.length)));
+    return [heading, ...(open ? list.map(item) : [])];
+  }));
+  if (focused) {
+    const cards = [...strip.querySelectorAll('.inst, .group-head')];
+    cards.find((card) => card.dataset.instance === focused.dataset.instance &&
+      card.dataset.group === focused.dataset.group)?.focus({ preventScroll: true });
+  }
   const sortBtn = $('#sort');
-  sortBtn.title = `Сортировка: ${SORT_BY[S.config.sortBy] ?? SORT_BY.played}`;
+  sortBtn.title = `${t('Сортировка')}: ${t(SORT_BY[S.config.sortBy] ?? SORT_BY.played)}`;
   const { discord, telegram, site } = S.config.links ?? {};
+  const sideLink = (label, glyph, onclick, style = '') => h(`button.side-link${style}`, { title: label, onclick }, icon(glyph), label);
   fill($('#side-foot'),
-    discord && h('button.side-link.discord', { onclick: () => act(() => call('openExternal', discord)) }, icon('chat'), 'Вступить в Discord'),
-    telegram && h('button.side-link', { onclick: () => act(() => call('openExternal', telegram)) }, icon('chat'), 'Telegram'),
-    site && h('button.side-link', { onclick: () => act(() => call('openExternal', site)) }, icon('globe'), 'Сайт'),
-    h('button.side-link', { onclick: () => act(() => call('openFolder')) }, icon('folder'), 'Папка лаунчера'),
-    h('button.side-link.support', { onclick: supportDialog }, icon('heart'), 'Поддержать лаунчер'),
+    discord && sideLink('Вступить в Discord', 'chat', () => act(() => call('openExternal', discord)), '.discord'),
+    telegram && sideLink('Telegram', 'chat', () => act(() => call('openExternal', telegram))),
+    site && sideLink('Сайт', 'globe', () => act(() => call('openExternal', site))),
+    sideLink('Папка лаунчера', 'folder', () => act(() => call('openFolder'))),
+    sideLink('Поддержать лаунчер', 'heart', supportDialog, '.support'),
     versionCard(),
   );
 }
@@ -354,7 +481,7 @@ function versionCard() {
       h('span', {}, h('b', {}, 'ShizoLauncher'), h('small', { className: update || pack?.updateAvailable ? 'warn' : '' }, update ? `доступна ${update.version}` : packText)),
     ),
     h('div.ver-btns', {},
-      h(`button.mini${update ? '.hot' : ''}`, { title: 'Проверить обновления лаунчера', onclick: manualUpdateCheck }, icon('refresh', 15), 'Лаунчер'),
+      S.platform === 'win32' && h(`button.mini${update ? '.hot' : ''}`, { title: 'Проверить обновления лаунчера', onclick: manualUpdateCheck }, icon('refresh', 15), 'Лаунчер'),
       h(`button.mini${pack?.updateAvailable && inst?.pack ? '.hot' : ''}`, { title: 'Проверить обновления сборки сервера', onclick: manualPackCheck }, icon('box', 15), 'Сборка'),
     ),
   );
@@ -390,7 +517,7 @@ function renderTop() {
   const pick = (id) => act(async () => (await call('setSettings', { selected: id }), (menuOpen = false), await refresh()));
   const item = (attrs, ...kids) => h('button.menu-item', { role: 'menuitem', ...attrs }, kids);
   fill($('#top-right'),
-    update && h('button.btn.primary', { onclick: updateDialog, title: 'Вышла новая версия лаунчера' }, icon('refresh', 16), `Обновление ${update.version}`),
+    update && h('button.btn.primary', { onclick: updateDialog, title: 'Вышла новая версия лаунчера' }, icon('refresh', 16), `${t('Обновление')} ${update.version}`),
     h('div.acct-wrap', { onclick: (e) => e.stopPropagation() },
       h('button.acct.glass', { 'aria-haspopup': 'menu', 'aria-expanded': String(menuOpen), title: 'Аккаунты', onclick: () => ((menuOpen = !menuOpen), renderTop()) },
         avatar(acc), h('span', {}, h('b', {}, acc?.name ?? 'Нет аккаунта'), h('small', {}, acc ? accountLabel(acc) : 'Войти')), icon('chevron', 16)),
@@ -403,12 +530,95 @@ function renderTop() {
         item({ onclick: () => go('accounts') }, icon('sliders'), 'Управление аккаунтами'),
       ),
     ),
+    S.config.multiEnabled && h('button.btn.glass', { onclick: multiDialog }, 'ShizoMulti'),
     h('button.icon-btn.glass', { onclick: () => go('settings'), title: 'Настройки', 'aria-label': 'Настройки' }, icon('sliders', 20)),
   );
 }
 
+function multiDialog() {
+  const instance = h('select', {}, S.instances.map((i) => h('option', { value: i.id, selected: i.id === S.config.current }, i.name)));
+  const direct = h('input', { placeholder: '192.168.1.10:25565' });
+  const invite = h('input', { placeholder: t('Код комнаты') });
+  const port = h('input', { type: 'number', min: 1, max: 65535, value: 25565 });
+  const transfer = h('input', { placeholder: t('Код передачи мира') });
+  const worlds = h('select');
+  const output = h('div.stack', { role: 'status' });
+  const content = h('div.multi-content');
+  const state = () => h('p.muted', {}, S.multi
+    ? S.multi.hosting ? 'Комната открыта.' : 'Комната готова. Открой мир для сети и укажи его порт.'
+    : 'Комната не создана.');
+  const updateRoom = async () => {
+    S = await call('state');
+    fill(output, state(), S.multi && h('div.inline.multi-invite', {},
+      h('label.field', {}, 'Приглашение', h('input', { readOnly: true, value: S.multi.invite })),
+      btn('Копировать', () => navigator.clipboard.writeText(S.multi.invite)),
+    ));
+  };
+  const btn = (label, fn) => h('button.btn', { onclick: (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    act(fn).finally(() => { button.disabled = false; });
+  } }, label);
+  const selected = () => {
+    if (!instance.value) throw new Error(t('Сначала создай сборку'));
+    return instance.value;
+  };
+  async function connect(address) {
+    if (!address) throw new Error(t('Укажи адрес или приглашение'));
+    const id = selected();
+    dlg.close();
+    await select(id);
+    await play(id, false, address);
+  }
+  async function loadWorldFolders() {
+    const list = await call('listWorlds', selected());
+    fill(worlds, list.map(({ folder, name }) => h('option', { value: folder }, name)));
+  }
+  const join = h('section.multi-pane', {},
+    h('label.field', {}, 'Ссылка-приглашение ShizoMulti', invite),
+    btn('Войти в комнату', async () => { selected(); await connect(await call('multiJoin', invite.value.trim())); }),
+    h('details', {}, h('summary', {}, 'Прямое подключение без VPS'),
+      h('label.field', {}, 'Адрес и порт игрока', direct), btn('Подключиться напрямую', () => connect(direct.value.trim()))));
+  const host = h('section.multi-pane', {},
+    h('p.muted', {}, 'На своём VPS запусти ретранслятор. Здесь открой мир для сети и введи порт, который показал Minecraft.'),
+    h('label.field', {}, 'Порт LAN-мира', port),
+    h('div.actions', {},
+      btn('Создать комнату', async () => { await call('multiCreate', selected(), Number(port.value)); await updateRoom(); }),
+      btn('Открыть принятую комнату', async () => { await call('multiHostPort', Number(port.value)); await updateRoom(); }),
+      btn('Закрыть комнату', async () => { await call('multiStop'); await updateRoom(); })),
+    btn('Скачать комплект для VPS', () => call('exportMultiRelay')));
+  const handoff = h('section.multi-pane', {},
+    h('p.muted', {}, 'Перед передачей сохрани мир и закрой Minecraft. Гости затем подключатся по прежнему приглашению.'),
+    h('label.field', {}, 'Мир для передачи', worlds),
+    btn('Загрузить снимок мира', async () => {
+      if (!worlds.value) throw new Error(t('Выбери мир'));
+      const code = await call('multiRelease', selected(), worlds.value);
+      await updateRoom();
+      output.append(h('div.inline.multi-invite', {}, h('label.field', {}, 'Код передачи мира', h('input', { readOnly: true, value: code })),
+        btn('Копировать', () => navigator.clipboard.writeText(code))));
+    }),
+    h('label.field', {}, 'Код передачи мира', transfer),
+    btn('Принять мир', async () => {
+      const result = await call('multiClaim', selected(), transfer.value);
+      await loadWorldFolders();
+      await updateRoom();
+      toast(`${t('Мир принят')}: ${result.folder}`);
+    }));
+  const modes = [['join', 'Подключиться', join], ['host', 'Открыть комнату', host], ['handoff', 'Передать мир', handoff]];
+  const tabs = h('nav.pills', { 'aria-label': 'ShizoMulti' });
+  const selectMode = (mode) => {
+    fill(tabs, modes.map(([key, label]) => h(`button.pill${mode === key ? '.on' : ''}`, { 'aria-pressed': String(mode === key), onclick: () => selectMode(key) }, label)));
+    fill(content, modes.find(([key]) => key === mode)[2]);
+    if (mode === 'handoff' && instance.value) act(loadWorldFolders);
+  };
+  instance.onchange = () => { if (handoff.isConnected) act(loadWorldFolders); };
+  dialog('ShizoMulti', h('div.stack', {}, h('label.field', {}, 'Сборка', instance), tabs, content, output), [closeBtn('Закрыть')]);
+  selectMode(S.multi ? 'host' : 'join');
+  act(updateRoom);
+}
+
 // 3D-скин выбранного аккаунта в меню. Сцена строится один раз и переиспользуется при перерисовках меню.
-const SKIN_SITE = { ely: 'https://ely.by/', microsoft: 'https://www.minecraft.net/msaprofile/mygames/editskin', offline: 'https://ely.by/' };
+const SKIN_SITE = { ely: 'https://ely.by/', offline: 'https://ely.by/' };
 function skinCard(acc) {
   let view3d = skinViews.get(acc.id);
   if (view3d instanceof HTMLElement) queueMicrotask(() => view3d.start());
@@ -442,32 +652,6 @@ function skinCard(acc) {
   );
 }
 
-// Справка о входе через Microsoft: что работает сейчас и что будет после одобрения лаунчера
-function msHelp() {
-  const step = (n, title, text) => h('div.row', {}, h('span.n', {}, String(n).padStart(2, '0')), h('div.body', {}, h('b', {}, title), h('span.wrap', {}, text)));
-  dlg.classList.add('wide');
-  dialog('Вход через аккаунт Microsoft',
-    h('div.stack', {},
-      h('p.muted', {}, 'Microsoft пускает в Minecraft только лаунчеры, которые одобрила Mojang. Как только ShizoLauncher получит одобрение, кнопка «Microsoft» заработает после обычного обновления лаунчера — ничего переустанавливать не придётся.'),
-      h('h3', {}, 'Когда вход заработает'),
-      h('div.rows', {},
-        step(1, 'Нажми «Добавить аккаунт» → «Microsoft»', 'Откроется окно с официальной страницей входа Microsoft (login.live.com).'),
-        step(2, 'Введи почту и пароль от аккаунта Microsoft', 'Тот, на который куплен Minecraft. Пароль вводится на сайте Microsoft — лаунчер его не видит и не хранит.'),
-        step(3, 'Подтверди вход', 'Если включена двухфакторная защита — введи код из приложения или письма.'),
-        step(4, 'Готово', 'Окно закроется само, аккаунт появится в списке. Ник и скин — как в лицензии.'),
-      ),
-      h('h3', {}, 'Если что-то пошло не так'),
-      h('div.rows', {},
-        step(1, '«У аккаунта нет Minecraft»', 'Проверь, что входишь тем же аккаунтом, на котором куплена игра (minecraft.net → Профиль).'),
-        step(2, '«Аккаунт Xbox не создан»', 'Зайди один раз на xbox.com этим аккаунтом и создай профиль — это бесплатно.'),
-        step(3, 'Аккаунт ребёнка', 'Взрослый в семейной группе Microsoft должен разрешить вход в сторонние приложения.'),
-      ),
-      h('h3', {}, 'А пока'),
-      h('p.muted', {}, 'Играй через Ely.by — это бесплатно, со скином, и на наш сервер пускает. Лицензионный ник можно занять и там.'),
-    ),
-    [closeBtn('Понятно'), h('button.btn.primary', { onclick: () => (dlg.close(), loginEly()) }, 'Войти через Ely.by')]);
-}
-
 // Свой скин офлайн-аккаунта: PNG 64×64 с компьютера. Видит его сам игрок; другим — если сервер раздаёт скины.
 function ownSkinDialog(acc) {
   menuOpen = false;
@@ -497,9 +681,6 @@ function addAccount() {
   const way = (title, text, fn) => h('button.way.glass', { onclick: fn }, h('b', {}, title), h('span', {}, text));
   dialog('Добавить аккаунт',
     h('div.stack', {},
-      S.config.azureClientId
-        ? way('Microsoft', 'Лицензионный аккаунт Minecraft', loginMicrosoft)
-        : h('button.way.glass.off', { onclick: msHelp }, h('b', {}, 'Microsoft — как войти с лицензией?'), h('span', {}, 'Вход через Microsoft ещё не включён. Нажми — расскажу, как играть с лицензией уже сейчас.')),
       way('Ely.by', 'Бесплатный аккаунт со скинами', () => loginEly()),
       way('Свой сервер', 'Сервер авторизации со скинами: LittleSkin, Blessing Skin и другие', loginCustom),
       way('Офлайн', 'Только ник, без пароля', loginOffline),
@@ -536,6 +717,7 @@ async function select(id) {
   sub = 'overview';
   S.config.current = id;
   render();
+  view.scrollTop = 0;
   await act(() => call('setSettings', { current: id }));
 }
 
@@ -635,7 +817,7 @@ function paintProgress() {
 
 function subtitle(i) {
   if (S.running.includes(i.id)) return 'Игра запущена. Приятной игры!';
-  if (!i.isPack) return i.lastPlayed ? `Последний запуск: ${new Date(i.lastPlayed).toLocaleString('ru')}` : 'Ещё ни разу не запускался';
+  if (!i.isPack) return i.lastPlayed ? `${t('Последний запуск')}: ${new Date(i.lastPlayed).toLocaleString(locale())}` : 'Ещё ни разу не запускался';
   if (srv) return `${srv.online} из ${srv.max} сейчас на сервере · пинг ${srv.latency} мс`;
   if (S.config.serverAddress) return 'Сервер сейчас не отвечает';
   return 'Официальная сборка сервера: ставится и обновляется одной кнопкой';
@@ -688,7 +870,7 @@ function viewClassic() {
           side('Консоль', 'terminal', open('console')),
           h('hr'),
           !i.virtual && side('Папка сборки', 'folder', () => act(() => call('openFolder', i.id))),
-          side('Ярлык на рабочий стол', 'link', () => makeShortcut(i)),
+          S.platform === 'win32' && side('Ярлык на рабочий стол', 'link', () => makeShortcut(i)),
           !i.virtual && !i.isPack && side('Экспорт', 'save', () => exportDialog(i)),
           !i.isPack && side('Сменить группу', 'sort', () => groupDialog(i)),
           !i.virtual && side('Параметры', 'sliders', open('options')),
@@ -697,7 +879,7 @@ function viewClassic() {
       ),
       h('div.pstatus.glass', {},
         h('span', {}, `Сборок: ${entries().length}`),
-        h('span', {}, `Наиграно всего: ${hours(played)}`),
+        S.config.showTotalPlayTime && h('span', {}, `${t('Наиграно всего')}: ${hours(played)}`),
         h('span', {}, acc ? `Аккаунт: ${acc.name} (${accountLabel(acc)})` : 'Аккаунт не выбран'),
         h('span.pstatus-ver', {}, `ShizoLauncher ${S.version}`),
       ),
@@ -727,33 +909,36 @@ function emptyHome() {
 
 function viewHome() {
   if (!cur()) return emptyHome();
-  if (S.config.uiMode === 'classic' && !classicOpen) return viewClassic();
+  const classic = S.config.uiMode === 'classic';
+  if (classic && !classicOpen) return viewClassic();
   const i = cur();
   const busy = S.busy.includes(i.id);
   const mc = i.mc ?? pack?.minecraft;
-  const subs = [['overview', 'Обзор'], ...(i.virtual ? [] : [...Object.entries(KIND), ['worlds', 'Миры'], ['servers', 'Серверы'], ['shots', 'Скриншоты']]), ['console', 'Консоль'], ...(i.virtual ? [] : [['options', 'Параметры']])];
+  const subs = [['overview', 'Обзор'], ...(i.virtual ? [] : [...Object.entries(KIND), ['worlds', 'Миры'], ['servers', 'Серверы'], ['shots', 'Скриншоты'], ['disk', 'Диск']]), ['console', 'Консоль'], ...(i.virtual ? [] : [['options', 'Параметры']])];
   if (!subs.some(([id]) => id === sub)) sub = 'overview';
 
-  fill(view,
-    h('div.chips', {},
-      S.config.uiMode === 'classic' && h('button.chip', { onclick: () => ((classicOpen = false), render()) }, '← Все сборки'),
+  const chips = h('div.chips', {},
+      classic && h('button.chip', { onclick: () => ((classicOpen = false), render()) }, '← Все сборки'),
       h('span.chip.hot', {}, i.isPack ? 'Сервер' : 'Экземпляр'),
       h('span.chip.ver-chip', { title: 'Версия лаунчера' }, `ShizoLauncher v${S.version}`),
       i.isPack && (i.pack?.version || pack?.latest) && h('span.chip', {}, `Сборка ${i.pack?.version ?? pack.latest}`),
       mc && h('span.chip', {}, `Minecraft ${mc}`),
       (i.loader ?? pack?.loader) && h('span.chip', {}, loaderLabel({ loader: i.loader ?? pack.loader })),
-    ),
-    i.isPack ? h('img.hero-logo', { src: 'assets/logo.webp', alt: S.config.serverName }) : h('h1', {}, tile(i), i.name),
-    h('p.sub', {}, subtitle(i)),
-    i.isPack && srv?.players?.length > 0 && h('div.online', {}, h('span.muted', {}, 'Сейчас играют:'), srv.players.map((n) => h('span.chip', {}, h('img', { src: `https://mc-heads.net/avatar/${encodeURIComponent(n)}/32`, alt: '', onerror: (e) => e.target.remove() }), n)), srv.online > srv.players.length && h('span.muted', {}, `и ещё ${srv.online - srv.players.length}`)),
-    h('div.actions', {},
+  );
+  const launch = h('div.actions', {},
       playButton(i),
       h('div.box.glass', {}, h('small', {}, i.isPack ? 'Сборка' : 'Версия'), h('b', {}, i.isPack ? (i.pack?.version ?? pack?.latest ?? '—') : `${i.mc} · ${loaderLabel(i)}`)),
       i.isPack && S.config.serverAddress && h('label.box.glass.joinbox', { title: 'После запуска игра сама подключится к серверу' },
         h('small', {}, 'Сразу на сервер'),
         h('button.switch', { role: 'switch', 'aria-checked': String(!!S.config.autoJoin), 'aria-label': 'Сразу заходить на сервер', onclick: () => act(async () => (await call('setSettings', { autoJoin: !S.config.autoJoin }), refresh())) })),
       !i.virtual && h('button.sq.glass', { title: 'Открыть папку игры', 'aria-label': 'Открыть папку игры', onclick: () => act(() => call('openFolder', i.id)) }, icon('folder', 22)),
-    ),
+  );
+  fill(view,
+    chips,
+    i.isPack ? h('img.hero-logo', { src: 'assets/logo.webp', alt: S.config.serverName }) : h('h1', {}, tile(i), i.name),
+    h('p.sub', {}, subtitle(i)),
+    i.isPack && srv?.players?.length > 0 && h('div.online', {}, h('span.muted', {}, 'Сейчас играют:'), srv.players.map((n) => h('span.chip', {}, h('img', { src: `https://mc-heads.net/avatar/${encodeURIComponent(n)}/32`, alt: '', onerror: (e) => e.target.remove() }), n)), srv.online > srv.players.length && h('span.muted', {}, `и ещё ${srv.online - srv.players.length}`)),
+    launch,
     busy && h('div.progress', { id: 'prog' }, h('div.bar.wait', {}, h('div')), h('span.muted', {}, 'Подготовка…')),
     h('nav.pills.glass.tabs2', {}, subs.map(([id, label]) => h(`button.pill${sub === id ? '.on' : ''}`, { onclick: () => ((sub = id), render()) }, id === 'console' && icon('terminal', 16), label))),
   );
@@ -765,6 +950,7 @@ function viewHome() {
   else if (sub === 'console') panelConsole(i);
   else if (sub === 'shots') panelShots(i);
   else if (sub === 'worlds') panelWorlds(i);
+  else if (sub === 'disk') panelDisk(i);
   else if (sub === 'servers') panelServers(i);
   else if (sub === 'options') panelOptions(i);
   else panelContent(i, sub);
@@ -802,6 +988,21 @@ function panelConsole(i) {
       h('div.actions', {},
         h('button.btn.primary', { onclick: () => copy((logs[i.id] ?? []).filter(lineShown).join('\n'), 'Журнал') }, 'Скопировать всё'),
         h('button.btn', { onclick: () => copy((logs[i.id] ?? []).filter((l) => lineLevel(l) === 'err').join('\n') || 'Ошибок нет', 'Ошибки') }, 'Скопировать ошибки'),
+        S.config.logService === 'mclogs' && h('button.btn', { onclick: () => act(async () => {
+          const text = await call('previewGameLog', (logs[i.id] ?? []).join('\n'));
+          const editor = h('textarea.args', { value: text, rows: 14, spellcheck: false, 'aria-label': 'Текст журнала' });
+          dialog('Отправить журнал', h('div.stack', {},
+            h('p.muted', {}, 'Проверь текст перед отправкой. Любой, у кого есть ссылка, сможет прочитать журнал.'),
+            editor,
+          ), [closeBtn(), h('button.btn.primary', { onclick: (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            act(async () => {
+              const url = await call('publishGameLog', editor.value);
+              dialog('Ссылка на журнал', h('input', { value: url, readOnly: true }), [closeBtn('Закрыть'), h('button.btn', { onclick: () => copy(url, t('Ссылка')) }, 'Копировать')]);
+            }).finally(() => { button.disabled = false; });
+          } }, 'Отправить')]);
+        }) }, 'Поделиться журналом'),
         !i.virtual && h('button.btn', { onclick: () => act(() => call('openLogs', i.id)) }, icon('folder', 16), 'Файлы журналов'),
         h('button.btn', { onclick: () => ((logs[i.id] = []), render()) }, 'Очистить'),
         h('span.muted', {}, 'Текст можно выделять мышью и копировать Ctrl+C.'),
@@ -816,7 +1017,7 @@ async function panelWorlds(i) {
   view.append(section);
   const list = (await act(() => call('listWorlds', i.id))) ?? [];
   if (!section.isConnected) return;
-  const ago = (t) => new Date(t).toLocaleString('ru', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const ago = (date) => new Date(date).toLocaleString(locale(), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
   section.append(list.length
     ? h('div.worlds', {}, list.map((w) => h('div.world.glass', {},
         w.icon ? h('img.world-ic', { src: `shizo://world/${i.id}/${encodeURIComponent(w.folder)}?t=${w.lastPlayed}`, alt: '' }) : h('div.world-ic.tile', {}, w.name[0]?.toUpperCase() ?? '?'),
@@ -826,6 +1027,7 @@ async function panelWorlds(i) {
           h('small.muted', {}, `${ago(w.lastPlayed)} · ${mb(w.size)}`),
         ),
         h('div.inline', {},
+          S.config.worldEditor && h('button.btn', { onclick: () => act(() => call('openTool', 'worldEditor', i.id, w.folder)) }, 'Редактор'),
           h('button.ghost-btn', { title: 'Открыть папку мира', onclick: () => act(() => call('openWorld', i.id, w.folder)) }, icon('folder')),
           h('button.ghost-btn', { title: 'Удалить в корзину', onclick: () => confirmDialog(`Удалить мир «${w.name}»?`, 'Мир уйдёт в корзину Windows — оттуда его можно вернуть.', 'В корзину', async () => { await call('removeWorld', i.id, w.folder); toast('Мир в корзине'); render(); }) }, icon('trash')),
         ))))
@@ -869,7 +1071,7 @@ async function panelShots(i) {
   if (!section.isConnected) return;
   const src = (s) => `shizo://shot/${i.id}/${encodeURIComponent(s.file)}`;
   const again = () => (dlg.close(), section.remove(), panelShots(i));
-  const open = (s) => dialog(new Date(s.time).toLocaleString('ru'), h('img.shot-big', { src: src(s), alt: s.file }), [
+  const open = (s) => dialog(new Date(s.time).toLocaleString(locale()), h('img.shot-big', { src: src(s), alt: s.file }), [
     h('button.btn.danger', { onclick: () => act(() => call('removeScreenshot', i.id, s.file)).then(again) }, 'В корзину'),
     h('button.btn', { onclick: () => act(() => call('showScreenshot', i.id, s.file)) }, 'Показать в папке'),
     h('button.btn', { onclick: () => act(async () => (await call('copyScreenshot', i.id, s.file), toast('Скриншот в буфере обмена'))) }, 'Скопировать'),
@@ -888,11 +1090,61 @@ function row(n, title, text, button) {
 const linkBtn = (label, fn) => h('button.link', { onclick: fn }, label);
 
 const hours = (ms) => {
+  if (S?.config.hoursOnly) return `${((ms ?? 0) / 3600000).toFixed(1)} ${t('ч')}`;
   const m = Math.round((ms ?? 0) / 60000);
-  return m < 60 ? `${m} мин` : `${Math.floor(m / 60)} ч ${m % 60} мин`;
+  const minutes = t('мин');
+  return m < 60 ? `${m} ${minutes}` : `${Math.floor(m / 60)} ${t('ч')} ${m % 60} ${minutes}`;
 };
 
 // «Обзор»: цифры по сборке сверху, ниже — что в порядке (зелёный), что требует внимания (жёлтый, красный) и что нажать
+function diskSize(bytes) {
+  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} ${t('ГБ')}`;
+  if (bytes >= 1048576) return mb(bytes);
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} ${t('КБ')}`;
+  return `${bytes} ${t('Б')}`;
+}
+
+async function panelDisk(i) {
+  const body = h('div.disk-usage', { 'aria-live': 'polite' }, h('p.muted', {}, 'Считаю размер файлов…'));
+  view.append(h('section.panel.glass.disk-panel', {},
+    h('div.panel-head', {}, h('h3', {}, 'Место на диске'), h('button.btn', { onclick: () => render() }, 'Пересчитать')),
+    body));
+  try {
+    const { game, shared, total } = await call('diskUsage', i.id);
+    if (!body.isConnected) return;
+    const colors = ['#fa779e', '#a994ff', '#69cacc', '#ffbc73', '#9ec879', '#7daeff', '#f695d0', '#e7d77f', '#b8a8ca'];
+    const sharedTotal = shared.reduce((sum, item) => sum + item.bytes, 0);
+    const chart = h('div.disk-chart', {}, h('div.disk-center', {}, h('strong', {}, diskSize(total)), h('span', {}, 'Эта сборка')));
+    let offset = 0;
+    const segments = game.map((entry, n) => {
+      const start = offset;
+      offset += entry.bytes / total * 100;
+      return `${colors[n]} ${start}% ${n === game.length - 1 ? 100 : offset}%`;
+    });
+    if (segments.length) chart.style.background = `conic-gradient(${segments.join(', ')})`;
+    const row = (entry, n) => {
+      const ratio = n != null && total ? entry.bytes / total : 0;
+      return h('li', {},
+      h('div.disk-row', {},
+        n != null && h('span.disk-dot', { style: `background:${colors[n]}`, 'aria-hidden': 'true' }),
+        h('span', {}, entry.label), n != null && h('small.muted', {}, new Intl.NumberFormat(locale(), { style: 'percent', maximumFractionDigits: 1 }).format(ratio)),
+        h('b', {}, diskSize(entry.bytes))),
+      n != null && h('div.disk-meter', { 'aria-hidden': 'true' }, h('span', { style: `width:${ratio * 100}%;background:${colors[n]}` })),
+      !!entry.items?.length && h('details', {}, h('summary', {}, 'Размеры миров'),
+        h('ul.disk-list', {}, entry.items.map((world) => h('li.disk-row', {}, h('span', {}, world.name), diskSize(world.bytes))))),
+      );
+    };
+    fill(body,
+      h('div.disk-overview', {}, chart, game.length ? h('ul.disk-list', { 'aria-label': 'Файлы сборки' }, game.map(row)) : h('p.muted', {}, 'В сборке пока нет файлов.')),
+      shared.length > 0 && h('details', {},
+        h('summary', {}, `${t('Общие файлы лаунчера')} · ${diskSize(sharedTotal)}`),
+        h('ul.disk-list', {}, shared.map((entry) => row(entry)))),
+    );
+  } catch (error) {
+    fill(body, h('p', {}, error.message));
+  }
+}
+
 function panelOverview(i) {
   const cfg = S.config;
   const acc = account();
@@ -919,18 +1171,18 @@ function panelOverview(i) {
     const tileStat = (label, value, onclick) => h(`${onclick ? 'button' : 'div'}.stat.glass`, { onclick }, h('b', {}, value), h('small', {}, label));
     const paint = (st) => fill(stats,
       tileStat('модов' + (st?.modsOff ? `, выкл. ${st.modsOff}` : ''), st ? String(st.mods) : '…', () => ((sub = 'mods'), render())),
-      tileStat('миров', st ? String(st.worlds) : '…'),
+      tileStat('миров', st ? String(st.worlds) : '…', () => ((sub = 'worlds'), render())),
       tileStat('скриншотов', st ? String(st.shots) : '…', () => ((sub = 'shots'), render())),
-      tileStat('наиграно', hours(i.playTime)),
-      tileStat('последний запуск', i.lastPlayed ? new Date(i.lastPlayed).toLocaleDateString('ru', { day: 'numeric', month: 'short' }) : 'ещё не было'),
-      tileStat('на диске', st ? (st.bytes > 1073741824 ? `${(st.bytes / 1073741824).toFixed(1)} ГБ` : `${Math.round(st.bytes / 1048576)} МБ`) : '…'),
+      S.config.showPlayTime && tileStat('наиграно', hours(i.playTime)),
+      tileStat('последний запуск', i.lastPlayed ? new Date(i.lastPlayed).toLocaleDateString(locale(), { day: 'numeric', month: 'short' }) : 'ещё не было'),
+      tileStat('на диске', st ? diskSize(st.bytes) : '…', () => ((sub = 'disk'), render())),
     );
     paint(null);
     call('instanceStats', i.id).then((st) => stats.isConnected && paint(st), () => {});
   }
   const bad = rows.filter((r) => r[0] !== 'ok').length;
   const main = h('section.panel.glass', {},
-    h('div.panel-head', {}, h('h3', {}, 'Состояние'), h(`span.chip${bad ? '' : '.hot'}`, {}, h(`i.dot.${rows.some((r) => r[0] === 'bad') ? 'bad' : bad ? 'warn' : 'ok'}`), bad ? `Требует внимания: ${bad}` : 'Всё готово к игре')),
+    h('div.panel-head', {}, h('h3', {}, 'Состояние'), h(`span.chip${bad ? '' : '.hot'}`, {}, h(`i.dot.${rows.some((r) => r[0] === 'bad') ? 'bad' : bad ? 'warn' : 'ok'}`), bad ? `${t('Требует внимания')}: ${bad}` : 'Всё готово к игре')),
     h('div.rows', {}, rows.map(([lvl, t, text, b]) => h('div.row', {}, h(`i.dot.${lvl}`), h('div.body', {}, h('b', {}, t), h('span.wrap', {}, text)), b))),
     h('div.panel-head', {}, h('h3', {}, 'Журнал игры'), linkBtn('Вся консоль', () => ((sub = 'console'), render()))),
     logBox(i.id, 8),
@@ -943,13 +1195,13 @@ function panelOverview(i) {
   const notes = i.isPack && (pack?.changelog || past.length || news.length);
   view.append(notes
     ? h('div.cols', {}, main, h('div.side-stack', {},
-      news.length > 0 && h('section.panel.glass', {}, h('h3', {}, 'Новости сервера'), h('div.history', {}, news.map((n) => h('div', {}, n.date && h('span.muted', {}, new Date(n.date).toLocaleDateString('ru')), h('pre.changelog', {}, n.text))))),
+      news.length > 0 && h('section.panel.glass', {}, h('h3', {}, 'Новости сервера'), h('div.history', {}, news.map((n) => h('div', {}, n.date && h('span.muted', {}, new Date(n.date).toLocaleDateString(locale())), h('pre.changelog', {}, n.text))))),
       h('section.panel.glass', {},
         h('h3', {}, `Что нового в ${pack.latest}`),
         h('pre.changelog', {}, pack.changelog || 'Без описания.'),
         modDiff(past.find((p) => p.version === pack.latest)),
         past.length > 1 && h('h3', {}, 'Прошлые версии'),
-        past.length > 1 && h('div.history', {}, past.filter((p) => p.version !== pack.latest).map((p) => h('div', {}, h('b', {}, p.version), h('span.muted', {}, p.date ? ` · ${new Date(p.date).toLocaleDateString('ru')}` : ''), h('pre.changelog', {}, p.changelog || 'Без описания.'), modDiff(p)))),
+        past.length > 1 && h('div.history', {}, past.filter((p) => p.version !== pack.latest).map((p) => h('div', {}, h('b', {}, p.version), h('span.muted', {}, p.date ? ` · ${new Date(p.date).toLocaleDateString(locale())}` : ''), h('pre.changelog', {}, p.changelog || 'Без описания.'), modDiff(p)))),
       )))
     : main);
 }
@@ -975,6 +1227,12 @@ async function panelContent(i, kind) {
   const section = h('section.panel.glass', {}, h('div.panel-head', {}, h('h3', {}, KIND[kind]), h('div.inline', {}, kind === 'mods' && i.loader && h('button.btn', { onclick: () => act(async () => { const r = await call('checkMods', i.id); r.problems.length ? modProblems(i.id, r.problems, false) : toast(`Проверено модов: ${r.checked} — проблем не найдено`); }) }, icon('check', 16), 'Проверить моды'), h('button.btn.primary', { onclick: () => openFinder() }, icon('search', 16), `Найти ${{ mods: 'моды', resourcepacks: 'ресурспаки', shaderpacks: 'шейдеры' }[kind]}`))));
   view.append(section);
   // Поиск на Modrinth открывается под списком, не уводя со страницы сборки
+  if (kind === 'mods' && !i.virtual) section.querySelector('.panel-head .inline').append(
+    h('button.btn', { onclick: () => act(async () => {
+      const installed = await call('installLocalMods', i.id);
+      if (installed.length) render();
+    }) }, 'Добавить JAR с диска'),
+  );
   const finder = h('section.panel.glass.finder');
   const openFinder = () => {
     if (finder.isConnected) return finder.scrollIntoView({ behavior: 'smooth' });
@@ -1043,7 +1301,7 @@ async function versionsDialog(i, kind, f, name) {
     h('div.stack', {},
       h('p.muted', {}, `Только версии под Minecraft ${i.mc} · ${loaderLabel(i)}. Старая версия заменит текущую — настройки мода останутся.`),
       list.length ? h('div.rows.scroll', {}, list.map((v) => h('div.row', {},
-        h('div.body', {}, h('b', {}, v.number), h('span', {}, [new Date(v.date).toLocaleDateString('ru'), v.type !== 'release' && (v.type === 'beta' ? 'бета' : 'альфа'), v.file].filter(Boolean).join(' · '))),
+        h('div.body', {}, h('b', {}, v.number), h('span', {}, [new Date(v.date).toLocaleDateString(locale()), v.type !== 'release' && (v.type === 'beta' ? 'бета' : 'альфа'), v.file].filter(Boolean).join(' · '))),
         v.id === f.versionId ? h('span.chip.hot', {}, 'Сейчас стоит') : h('button.btn', { onclick: (e) => act(async () => {
           e.currentTarget.disabled = true;
           await call('installVersion', i.id, v.id, f.file, kind);
@@ -1096,7 +1354,7 @@ function panelOptions(i) {
         h('button.tool', { onclick: () => repair(i.id) }, icon('check', 20), h('span', {}, h('b', {}, 'Проверить файлы'), h('small', {}, 'найти и восстановить повреждённые'))),
         h('button.tool', { onclick: () => act(async () => (await call('pickIcon', i.id)) && (await refresh())) }, tile(i), h('span', {}, h('b', {}, 'Сменить иконку'), h('small', {}, i.icon ? h('span.link-inline', { onclick: (e) => (e.stopPropagation(), act(async () => (await call('resetIcon', i.id), await refresh()))) }, 'вернуть обычную') : 'PNG, JPG, WebP или GIF'))),
         !i.isPack && h('button.tool', { onclick: () => exportDialog(i) }, icon('save', 20), h('span', {}, h('b', {}, 'Экспорт'), h('small', {}, '.mrpack или .zip для Prism'))),
-        h('button.tool', { onclick: () => makeShortcut(i) }, icon('link', 20), h('span', {}, h('b', {}, 'Ярлык на рабочий стол'), h('small', {}, 'запуск этой сборки в один клик'))),
+        S.platform === 'win32' && h('button.tool', { onclick: () => makeShortcut(i) }, icon('link', 20), h('span', {}, h('b', {}, 'Ярлык на рабочий стол'), h('small', {}, 'запуск этой сборки в один клик'))),
         h('button.tool.danger', {
           onclick: () =>
             confirmDialog(`Удалить «${i.name}»?`, 'Папка экземпляра удалится целиком: миры, скриншоты, моды и настройки. Вернуть будет нельзя.', 'Удалить навсегда', async () => {
@@ -1140,8 +1398,13 @@ async function panelExtras(i) {
   const drawBackups = async () => {
     const list = (await act(() => call('listBackups', i.id))) ?? [];
     backups.replaceChildren(...(list.length ? list.map((b) => h('div.row', {},
-      h('div.body', {}, h('b', {}, new Date(b.at).toLocaleString('ru')), h('span', {}, `${b.label} · ${b.items.join(', ')}`)),
-      h('button.btn', { onclick: () => confirmDialog('Восстановить копию?', `Миры и настройки вернутся к состоянию на ${new Date(b.at).toLocaleString('ru')}. Текущие перед этим тоже сохранятся в копию — откат можно отменить.`, 'Восстановить', async () => { await call('restoreBackup', i.id, b.name); toast('Восстановлено'); drawBackups(); }) }, 'Восстановить'),
+      h('div.body', {}, h('b', {}, new Date(b.at).toLocaleString(locale())), h('span', {}, `${b.label} · ${b.items.join(', ')}`)),
+      h('button.btn', { onclick: () => confirmDialog('Восстановить копию?', `Миры и настройки вернутся к состоянию на ${new Date(b.at).toLocaleString(locale())}. Текущие перед этим тоже сохранятся в копию — откат можно отменить.`, 'Восстановить', async () => { await call('restoreBackup', i.id, b.name); toast('Восстановлено'); drawBackups(); }) }, 'Восстановить'),
+      h('button.btn.danger', { onclick: () => confirmDialog('Удалить резервную копию?', new Date(b.at).toLocaleString(locale()), 'В корзину', async () => {
+        await call('removeBackup', i.id, b.name);
+        toast('Копия перемещена в корзину');
+        await drawBackups();
+      }) }, 'Удалить'),
     )) : [h('div.empty', {}, 'Копий пока нет.')]));
   };
   drawBackups();
@@ -1427,7 +1690,7 @@ async function newInstance() {
 }
 
 // ---------- разработка: превью будущих обновлений, ивенты ----------
-const postDate = (p) => (p.date ? new Date(p.date).toLocaleDateString('ru', { day: 'numeric', month: 'long', year: 'numeric' }) : '');
+const postDate = (p) => (p.date ? new Date(p.date).toLocaleDateString(locale(), { day: 'numeric', month: 'long', year: 'numeric' }) : '');
 function media(m, cls = '') {
   return m.type === 'video'
     ? h(`video${cls}`, { src: m.src, muted: true, loop: true, autoplay: true, playsInline: true, controls: !cls, preload: 'metadata' })
@@ -1480,7 +1743,6 @@ function viewAccounts() {
     h('div.panel-head', {}, h('h2', {}, 'Аккаунты'), h('button.btn.primary', { onclick: addAccount }, icon('plus', 16), 'Добавить аккаунт')),
     h('p.sub', {}, 'Можно добавить несколько и переключаться. Токены хранятся зашифрованными на этом компьютере.'),
     h('div.cards', {},
-      h('section.card.glass', {}, h('h3', {}, 'Microsoft'), h('p', {}, 'Лицензионный аккаунт Minecraft. Работает на любых серверах.'), S.config.azureClientId ? h('button.btn.primary', { onclick: loginMicrosoft }, 'Войти') : h('button.btn', { onclick: msHelp }, 'Как войти?')),
       h('section.card.glass', {}, h('h3', {}, 'Ely.by'), h('p', {}, 'Бесплатный аккаунт со скинами. Нужен для входа на наш сервер без лицензии.'), h('button.btn.primary', { onclick: () => loginEly() }, 'Войти')),
       h('section.card.glass', {}, h('h3', {}, 'Офлайн'), h('p', {}, 'Только ник. Для одиночной игры и серверов без проверки аккаунта.'), h('button.btn.primary', { onclick: loginOffline }, 'Добавить')),
     ),
@@ -1566,13 +1828,6 @@ function loginEly(needTotp) {
   dlg.showModal();
 }
 
-async function loginMicrosoft() {
-  dialog('Вход через Microsoft', h('p.muted', {}, 'Войди в открывшемся окне Microsoft. Пароль вводится на сайте Microsoft — лаунчер его не видит.'), [h('button.btn', { onclick: () => (call('cancel', 'ms'), dlg.close()) }, 'Отмена')]);
-  const acc = await act(() => call('msLogin'));
-  dlg.close();
-  if (acc) (toast(`Привет, ${acc.name}!`), refresh());
-}
-
 // ---------- настройки ----------
 let settingsTab = 'game';
 // Найденные Java: выбрать одну из списка
@@ -1584,23 +1839,54 @@ async function javaFinder(input, set) {
   dialog('Найденные Java',
     list.length ? h('div.rows.scroll', {}, list.map((j) => h('div.row', {},
       h('span.chip.hot', {}, `Java ${j.major ?? '?'}`),
-      h('div.body', {}, h('b', {}, j.version ? `${j.version}${j.vendor ? ` · ${j.vendor}` : ''}` : 'Версия неизвестна'), h('span.wrap', {}, `${j.source} · ${j.path}`)),
+      h('div.body', {}, h('b', {}, [j.version || t('Версия неизвестна'), j.vendor, j.architecture].filter(Boolean).join(' · ')), h('span.wrap', {}, `${j.source} · ${j.path}`)),
       h('button.btn', { onclick: () => ((input.value = j.path), set({ javaPath: j.path }), dlg.close(), toast(`Выбрана Java ${j.major ?? ''}`)) }, 'Выбрать'),
+      j.source === 'ShizoLauncher' && h('button.btn.danger', { onclick: () => confirmDialog('Удалить установку Java?', j.path, 'В корзину', async () => {
+        await call('removeManagedJava', j.path);
+        toast('Установка Java перемещена в корзину');
+      }) }, 'В корзину'),
     ))) : h('p.muted', {}, 'Java не нашлась. Ничего страшного: с включённой автозагрузкой лаунчер скачает нужную сам.'),
     [closeBtn('Закрыть')]);
 }
 
-const SETTINGS_TABS = [['game', 'Игра'], ['java', 'Java и память'], ['look', 'Оформление'], ['launch', 'Запуск и обновления'], ['notify', 'Уведомления и трей'], ['diag', 'Диагностика'], ['about', 'О лаунчере']];
+async function javaDownload() {
+  const list = (await act(() => call('versions'))) ?? [];
+  const release = h('select', {}, list.filter((v) => v.type === 'release').map((v) => h('option', { value: v.id }, v.id)));
+  if (!release.options.length) return;
+  const download = h('button.btn.primary', { onclick: () => act(async () => {
+    download.disabled = true;
+    try {
+      await call('installJava', release.value);
+      dlg.close();
+      toast('Java установлена');
+    } finally { download.disabled = false; }
+  }) }, 'Скачать Java');
+  dialog('Скачать Java', h('label.field', {}, 'Версия Minecraft', release), [closeBtn(), download]);
+}
+
+const SETTINGS_TABS = [['game', 'Игра'], ['java', 'Java и память'], ['look', 'Оформление'], ['launch', 'Запуск и обновления'], ['tasks', 'Задания и консоль'], ['commands', 'Команды и окружение'], ['files', 'Папки и файлы'], ['proxy', 'Прокси'], ['services', 'Службы'], ['extensions', 'Спецвозможности'], ['notify', 'Уведомления и трей'], ['diag', 'Диагностика'], ['about', 'О лаунчере']];
 // Какой раздел к какой вкладке относится — по заголовку панели
 const SETTINGS_OF = { 'Игра': 'game', 'Установка Java': 'java', 'Память': 'java', 'Аргументы Java': 'java', 'Скрытые предупреждения': 'diag', 'Оформление': 'look', 'Интерфейс': 'look', 'Запуск и обновления': 'launch', 'Фоновая работа и уведомления': 'notify', 'Диагностика и кэш': 'diag', 'Поддержать лаунчер': 'about', 'Данные': 'about', 'О лаунчере': 'about' };
+Object.assign(SETTINGS_OF, { 'Задания и консоль': 'tasks', 'Команды и окружение': 'commands', 'Нативные библиотеки': 'commands', 'Папки и файлы': 'files', 'Прокси': 'proxy', 'Службы': 'services', 'Инструменты': 'services', ShizoMulti: 'extensions' });
 
 function viewSettings() {
   const cfg = S.config;
+  const windows = S.platform === 'win32';
   const set = (patch) => act(async () => (await call('setSettings', patch), (S = await call('state')), renderSide()));
   const memLabel = h('b', {}, `${cfg.memory} МБ`);
   const memory = h('input', { type: 'range', min: 1024, max: Math.max(2048, S.totalMem - 1024), step: 256, value: cfg.memory, 'aria-label': 'Память для игры', oninput: (e) => (memLabel.textContent = `${e.target.value} МБ`), onchange: (e) => set({ memory: Number(e.target.value) }) });
   const text = (key, placeholder) => h('input', { type: 'text', value: cfg[key] ?? '', placeholder, onchange: (e) => set({ [key]: e.target.value.trim() }).then(loadRemote) });
   const restyle = (patch) => act(async () => (await call('setSettings', patch), await refresh()));
+  const flag = (key, label) => h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg[key], onchange: (e) => set({ [key]: e.target.checked }) }), label);
+  const numberSetting = (key, label, min, max) => h('label.field', {}, label, h('input', { type: 'number', min, max, value: cfg[key], onchange: (e) => {
+    if (e.target.checkValidity() && e.target.value !== '') set({ [key]: Number(e.target.value) });
+  } }));
+  const textSetting = (key, label) => h('label.field', {}, label, h('input', { value: cfg[key] ?? '', spellcheck: false, onchange: (e) => set({ [key]: e.target.value.trim() }) }));
+  const proxyMode = h('select', {}, option({ system: 'Системный', direct: 'Без прокси', http: 'HTTP', socks5: 'SOCKS5' }, cfg.proxyMode));
+  const proxyHost = h('input', { value: cfg.proxyHost, placeholder: '127.0.0.1' });
+  const proxyPort = h('input', { type: 'number', min: 1, max: 65535, value: cfg.proxyPort });
+  const proxyUser = h('input', { autocomplete: 'off' });
+  const proxyPassword = h('input', { type: 'password', autocomplete: 'new-password' });
   // Пока тянешь ползунок — меняется только картинка, настройка сохранится, когда отпустишь
   const preview = (patch, input) => (Object.assign(S.config, patch), applyStyle(), (input.parentElement.firstChild.textContent = 'bgBlur' in patch ? `Размытие фона: ${patch.bgBlur} px` : `Затемнение фона: ${patch.bgDim}%`));
   const runCheckup = async () => {
@@ -1617,13 +1903,20 @@ function viewSettings() {
   const java = text('javaPath', 'Пусто — лаунчер сам скачает нужную Java');
   view.replaceChildren(
     h('div.panel-head', {}, h('h2', {}, 'Настройки'), h('button.btn', { onclick: () => confirmDialog('Сбросить настройки?', 'Память, вид, фон, уведомления и остальные настройки вернутся к начальным. Аккаунты, сборки и миры не тронутся.', 'Сбросить', async () => { await call('resetSettings'); toast('Настройки сброшены'); await refresh(); }) }, icon('refresh', 16), 'Сбросить всё')),
-    h('nav.pills.glass.settings-tabs', {}, SETTINGS_TABS.map(([id, label]) => h(`button.pill${settingsTab === id ? '.on' : ''}`, { onclick: () => ((settingsTab = id), viewSettings(), (view.scrollTop = 0)) }, label))),
+    h('nav.settings-nav.glass', { 'aria-label': 'Разделы настроек' }, [
+      ['Лаунчер', ['look', 'launch', 'notify', 'about']],
+      ['Minecraft', ['game', 'java', 'commands', 'files']],
+      ['Сеть и инструменты', ['tasks', 'proxy', 'services', 'extensions', 'diag']],
+    ].map(([group, ids]) => h('div.settings-group', {}, h('span', {}, group), ids.map((id) => {
+      const label = SETTINGS_TABS.find(([key]) => key === id)[1];
+      return h(`button.settings-link${settingsTab === id ? '.on' : ''}`, { 'aria-pressed': String(settingsTab === id), onclick: () => ((settingsTab = id), viewSettings(), (view.scrollTop = 0)) }, label);
+    })))),
     h('section.panel.glass', {},
       h('h3', {}, 'О лаунчере'),
       h('div.about', {},
         h('img', { src: 'assets/icon.png', alt: '' }),
-        h('div', {}, h('b', {}, `ShizoLauncher ${S.version}`), h('span.muted', {}, update ? `Доступна версия ${update.version}` : 'Последняя версия')),
-        h('button.btn', { onclick: manualUpdateCheck }, icon('refresh', 16), 'Проверить обновления'),
+        h('div', {}, h('b', {}, `ShizoLauncher ${S.version}`), windows && h('span.muted', {}, update ? `Доступна версия ${update.version}` : 'Последняя версия')),
+        windows && h('button.btn', { onclick: manualUpdateCheck }, icon('refresh', 16), 'Проверить обновления'),
       ),
       h('div.actions', {},
         h('button.btn', { onclick: () => act(() => call('openExternal', `https://github.com/${S.config.updateRepo}/releases`)) }, 'Что нового в версиях'),
@@ -1633,8 +1926,28 @@ function viewSettings() {
     h('section.panel.glass', {},
       h('h3', {}, 'Запуск и обновления'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.splash !== false, onchange: (e) => set({ splash: e.target.checked }) }), 'Окно загрузки при запуске'),
+      windows ? [
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.autoUpdate !== false, onchange: (e) => set({ autoUpdate: e.target.checked }) }), 'Обновлять лаунчер автоматически при запуске — как Discord'),
       h('p.muted', {}, 'Окно загрузки проверяет новую версию, скачивает и ставит её, а потом открывает лаунчер. Без окна загрузки обновление предложит кнопка «Обновление» наверху.'),
+      flag('launcherChecks', 'Проверять обновления лаунчера в фоне'),
+      numberSetting('launcherUpdateMinutes', 'Интервал проверки, мин', 5, 10080),
+      h('div.actions', {},
+        h('button.btn', { onclick: () => act(async () => {
+          if (await call('importLauncherUpdatePolicy')) {
+            update = null;
+            renderTop();
+            toast('Тестовая очередь загружена');
+          }
+        }) }, 'Импортировать тестовую очередь'),
+        h('button.btn', { onclick: () => act(async () => {
+          await call('removeLauncherUpdatePolicy');
+          update = null;
+          renderTop();
+          toast('Тестовая очередь сброшена');
+        }) }, 'Сбросить тестовую очередь'),
+      ),
+      h('p.muted', {}, 'Тестовый файл из админки действует только на этом компьютере и имеет приоритет над общей очередью.'),
+      ] : h('p.muted', {}, 'На Linux лаунчер обновляется установкой нового пакета.'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.bgUpdate !== false, onchange: (e) => set({ bgUpdate: e.target.checked }) }), 'Обновлять сборку сервера в фоне, пока лаунчер открыт'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.modCheck !== false, onchange: (e) => set({ modCheck: e.target.checked }) }), 'Проверять моды перед запуском игры'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.discordPresence !== false, onchange: (e) => set({ discordPresence: e.target.checked }) }), 'Показывать в Discord, что я играю'),
@@ -1645,6 +1958,8 @@ function viewSettings() {
       h('div.actions', {},
         h('button.btn', { onclick: () => javaFinder(java, set) }, icon('search', 16), 'Найти'),
         h('button.btn', { onclick: async () => { const p = await act(() => call('pickJava')); if (p) (java.value = p), set({ javaPath: p }); } }, 'Обзор…'),
+        h('button.btn', { onclick: javaDownload }, 'Скачать Java'),
+        h('button.btn', { disabled: !cfg.javaPath, onclick: () => act(async () => dialog('Версия Java', h('pre', {}, await call('testJava')), [closeBtn('Закрыть')])) }, 'Проверить Java'),
         cfg.javaPath && h('button.btn', { onclick: () => ((java.value = ''), set({ javaPath: '' })) }, 'Подбирать автоматически'),
       ),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.autoJava !== false, onchange: (e) => set({ autoJava: e.target.checked }) }), 'Автозагрузка Java от Mojang — нужная версия под каждую версию игры'),
@@ -1676,11 +1991,101 @@ function viewSettings() {
         h('label.field', {}, 'Окно игры', h('select', { onchange: (e) => { const [w, hh] = e.target.value.split('x').map(Number); set({ gameWidth: w || 0, gameHeight: hh || 0 }); } }, option({ '0x0': 'Как решит игра', '854x480': '854 × 480', '1280x720': '1280 × 720', '1600x900': '1600 × 900', '1920x1080': '1920 × 1080', '2560x1440': '2560 × 1440' }, `${cfg.gameWidth || 0}x${cfg.gameHeight || 0}`))),
       ),
       h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.gameFullscreen, onchange: (e) => set({ gameFullscreen: e.target.checked }) }), 'Запускать игру на весь экран'),
+      h('div.form', {}, numberSetting('gameWidth', 'Ширина окна, пиксели', 0, 16384), numberSetting('gameHeight', 'Высота окна, пиксели', 0, 16384)),
+      flag('exitAfterGame', 'Закрывать лаунчер после игры'),
+      flag('copyGameScreenshots', 'Копировать снимки Minecraft в буфер обмена'),
+      flag('trackPlayTime', 'Записывать время игры'),
+      flag('showPlayTime', 'Показывать время игры'),
+      flag('showTotalPlayTime', 'Показывать общее время игры'),
+      flag('hoursOnly', 'Показывать время только в часах'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Задания и консоль'),
+      h('div.form', {},
+        numberSetting('maxJobs', 'Параллельные задачи', 1, 32),
+        numberSetting('downloadThreads', 'Потоки загрузки', 1, 32),
+        numberSetting('downloadAttempts', 'Попытки загрузки', 1, 10),
+        numberSetting('httpTimeout', 'Ожидание ответа HTTP, сек', 5, 600),
+        numberSetting('logLines', 'Максимум строк консоли', 100, 100000),
+      ),
+      flag('stopFullLog', 'Не добавлять новые строки после заполнения консоли'),
+      flag('consoleStart', 'Открывать консоль при запуске игры'),
+      flag('consoleCrash', 'Открывать консоль при сбое'),
+      flag('consoleClose', 'Закрывать консоль после успешного выхода'),
+      flag('autoDependencies', 'Устанавливать зависимости модов автоматически'),
+      flag('trackModMetadata', 'Показывать сведения о модах с Modrinth'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Команды и окружение'),
+      textSetting('preLaunch', 'Предстартовая команда'),
+      textSetting('gameWrapper', 'Команда-обёртка'),
+      textSetting('postExit', 'Команда после выхода'),
+      h('label.field', {}, 'Переменные окружения', h('textarea.args', { value: cfg.gameEnvironment, rows: 5, placeholder: 'KEY=value', spellcheck: false, onchange: (e) => set({ gameEnvironment: e.target.value }) })),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Нативные библиотеки'),
+      textSetting('glfwPath', 'Путь к GLFW'),
+      textSetting('openalPath', 'Путь к OpenAL'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Папки и файлы'),
+      h('p.muted', {}, 'Смена папки не переносит файлы. Чтобы снова увидеть старые сборки, верни предыдущую папку.'),
+      ...[['instances', 'Сборки'], ['runtimes', 'Автозагрузка Java'], ['skins', 'Локальные скины'], ['icons', 'Исходники иконок'], ['mods', 'Локальные файлы модов'], ['downloads', 'Загрузки']].map(([key, title]) =>
+        h('div.row', {}, h('div.body', {}, h('b', {}, title), h('span.wrap', {}, S.directories[key])),
+          h('button.btn', { onclick: () => act(async () => { if (await call('pickLocation', key)) await refresh(); }) }, 'Обзор…'))),
+      h('button.btn', { onclick: () => act(async () => { await call('resetLocations'); await refresh(); }) }, 'Вернуть стандартные папки'),
+      flag('validateLocalMods', 'Проверять метаданные локальных JAR перед импортом'),
+      flag('moveLocalMods', 'Перемещать исходные JAR в корзину после копирования'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Прокси'),
+      h('p.muted', {}, 'Эта настройка применяется к сетевым запросам лаунчера.'),
+      h('div.form', {}, h('label.field', {}, 'Тип прокси', proxyMode), h('label.field', {}, 'Адрес', proxyHost), h('label.field', {}, 'Порт', proxyPort)),
+      textSetting('userAgent', 'User Agent'),
+      h('button.btn.primary', { onclick: () => set({ proxyMode: proxyMode.value, proxyHost: proxyHost.value.trim(), proxyPort: Number(proxyPort.value) }) }, 'Сохранить'),
+      h('div.form', {}, h('label.field', {}, 'Пользователь HTTP-прокси', proxyUser), h('label.field', {}, 'Пароль HTTP-прокси', proxyPassword)),
+      h('div.actions', {},
+        h('button.btn', { onclick: () => act(async () => {
+          await call('setSettings', { proxyMode: proxyMode.value, proxyHost: proxyHost.value.trim(), proxyPort: Number(proxyPort.value) });
+          await call('saveProxyCredentials', proxyUser.value, proxyPassword.value);
+          await refresh();
+        }) }, 'Сохранить доступ к прокси'),
+        S.proxyCredentials && h('button.btn', { onclick: () => act(async () => {
+          await call('saveProxyCredentials', '', '');
+          await refresh();
+        }) }, 'Удалить сохранённый пароль'),
+      ),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'ShizoMulti'),
+      flag('multiEnabled', 'Включить совместную игру'),
+      textSetting('multiRelay', 'HTTPS-адрес ретранслятора'),
+      h('div.actions', {},
+        h('button.btn', { onclick: multiDialog }, 'Открыть ShizoMulti'),
+        h('button.btn', { onclick: () => act(async () => { if (await call('exportMultiRelay')) toast('Комплект VPS сохранён'); }) }, 'Скачать комплект для VPS'),
+        h('button.btn', { onclick: () => act(async () => { await call('checkMultiRelay', S.config.multiRelay); toast('Ретранслятор доступен'); }) }, 'Проверить адрес'),
+      ),
+      h('p.muted', {}, 'Распакуй комплект на своём VPS, запусти сервер по инструкции из архива и укажи его HTTPS-адрес.'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Службы'),
+      textSetting('metadataUrl', 'HTTPS-адрес манифеста Minecraft'),
+      textSetting('resourcesUrl', 'HTTPS-адрес ресурсов Minecraft'),
+      h('label.field', {}, 'Отправка журналов', h('select', { onchange: (e) => set({ logService: e.target.value }) }, option({ off: 'Отключена', mclogs: 'mclo.gs' }, cfg.logService))),
+      textSetting('logServiceUrl', 'HTTPS-адрес сервиса журналов'),
+      h('p.muted', {}, 'Пустые поля используют серверы Mojang. Изменяй адреса только для доверенных источников.'),
+    ),
+    h('section.panel.glass', {},
+      h('h3', {}, 'Инструменты'),
+      ...[['textEditor', 'Текстовый редактор'], ['worldEditor', 'Редактор мира'], ['profiler', 'Профайлер']].map(([key, label]) => h('div.row', {},
+        h('div.body', {}, h('b', {}, label), h('span.wrap', {}, cfg[key] || 'Не настроен')),
+        h('button.btn', { onclick: () => act(async () => { if (await call('pickTool', key)) await refresh(); }) }, 'Обзор…'),
+        key !== 'worldEditor' && cfg[key] && h('button.btn', { onclick: () => act(() => call('openTool', key)) }, 'Открыть'),
+      )),
     ),
     h('section.panel.glass', {},
       h('h3', {}, 'Оформление'),
       h('div.form', {},
-        h('label.field', {}, 'Вид лаунчера', h('select', { onchange: (e) => ((classicOpen = false), restyle({ uiMode: e.target.value })) }, option({ modern: 'Современный — список сборок слева', classic: 'Классический, как Prism — сетка сборок' }, cfg.uiMode))),
         h('label.field', {}, 'Порядок сборок', h('select', { onchange: (e) => restyle({ sortBy: e.target.value }) }, option(SORT_BY, cfg.sortBy))),
       ),
       h('div.form', {},
@@ -1688,6 +2093,16 @@ function viewSettings() {
         h('label.field', {}, 'Фон', h('select', { onchange: (e) => restyle({ liveBg: e.target.value === 'live' }) }, option({ live: 'Живой фон SHIZOSTAN', still: 'Неподвижный кадр — меньше нагрузки' }, cfg.liveBg === false ? 'still' : 'live'))),
       ),
       h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.calm, onchange: (e) => restyle({ calm: e.target.checked }) }), 'Спокойный режим: без анимаций и живого фона — для слабых ПК'),
+      h('label.field', {}, 'Язык', h('select', { onchange: (e) => restyle({ language: e.target.value }) }, option({ ru: 'Русский', en: 'English' }, cfg.language))),
+      h('p.muted', {}, 'Встроенные оформления работают без загрузки. Выбери карточку, чтобы сразу примерить стиль.'),
+      appearanceCards(cfg.uiMode, (id) => act(async () => {
+          classicOpen = false;
+          await call('setSettings', { uiMode: id });
+          await refresh();
+      })),
+      h('div.actions', {},
+        h('button.btn', { onclick: importInstanceDialog }, 'Перенести сборки из другого лаунчера'),
+      ),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.showServerPack !== false, onchange: (e) => restyle({ showServerPack: e.target.checked }) }), `Показывать сборку сервера ${cfg.serverName} в списке`),
       h('div.themes', {}, Object.entries(THEMES).map(([id, label]) => h(`button.theme.t-${id}${cfg.theme === id ? '.on' : ''}`, { 'aria-pressed': String(cfg.theme === id), onclick: () => restyle({ theme: id }) }, h('i'), label))),
       h('div.form', {},
@@ -1699,7 +2114,7 @@ function viewSettings() {
     ),
     h('section.panel.glass', {},
       h('h3', {}, 'Фоновая работа и уведомления'),
-      h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.autostart, onchange: (e) => set(e.target.checked ? { autostart: true, closeToTray: true } : { autostart: false }).then(() => viewSettings()) }), 'Запускать вместе с Windows — свёрнутым в трей'),
+      S.platform === 'win32' && h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.autostart, onchange: (e) => set(e.target.checked ? { autostart: true, closeToTray: true } : { autostart: false }).then(() => viewSettings()) }), 'Запускать вместе с Windows — свёрнутым в трей'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: !!cfg.closeToTray, onchange: (e) => set({ closeToTray: e.target.checked }) }), 'Крестик сворачивает лаунчер в трей, а не закрывает'),
       h('p.muted', {}, 'В трее лаунчер заранее докачивает обновления сборки и присылает уведомления. Закрыть совсем — правой кнопкой по значку в трее → «Выйти».'),
       h('label.check', {}, h('input', { type: 'checkbox', checked: cfg.notifications !== false, onchange: (e) => set({ notifications: e.target.checked }).then(() => viewSettings()) }), h('b', {}, 'Уведомления')),
@@ -1735,7 +2150,12 @@ function viewSettings() {
       h('div.actions', {}, h('button.btn', { onclick: () => act(() => call('openFolder')) }, icon('folder', 16), 'Открыть папку лаунчера')),
     ),
   );
-  for (const sec of view.querySelectorAll(':scope > section.panel')) sec.hidden = (SETTINGS_OF[sec.querySelector('h3')?.textContent] ?? 'about') !== settingsTab;
+  const labels = new Map(Object.entries(SETTINGS_OF).map(([label, section]) => [t(label), section]));
+  const pages = Array.from(view.querySelectorAll(':scope > section.panel'));
+  for (const sec of pages) sec.hidden = (labels.get(sec.querySelector('h3')?.textContent) ?? 'about') !== settingsTab;
+  const nav = view.querySelector('.settings-nav');
+  nav.replaceWith(h('div.settings-layout', {}, h('div.settings-slot'), h('div.settings-pages', {}, pages)));
+  view.querySelector('.settings-slot').replaceWith(nav);
 }
 
 // ---------- события из главного процесса ----------
@@ -1756,14 +2176,25 @@ api.on('progress', (p) => {
 
 api.on('game', (g) => {
   S.running = S.running.filter((id) => id !== g.id);
-  if (g.running) S.running.push(g.id);
-  else if (!stopping.delete(g.id) && g.code) crashReport(g);
+  const selected = tab === 'home' && cur()?.id === g.id;
+  if (g.running) {
+    S.running.push(g.id);
+    if (selected && S.config.consoleStart) (classicOpen = true), (sub = 'console');
+  } else if (!stopping.delete(g.id) && g.code && S.config.consoleCrash) {
+    if (selected) (classicOpen = true), (sub = 'console');
+    crashReport(g);
+  } else if (selected && sub === 'console' && S.config.consoleClose) sub = 'overview';
   if (tab === 'home') render();
   else renderSide();
 });
 
 // Клик по уведомлению или пункту меню в трее
-api.on('navigate', ({ tab: to, post, action, launch } = {}) => {
+let pendingNavigation;
+api.on('navigate', (request) => {
+  if (!S?.config.setupComplete) pendingNavigation = request;
+  else navigate(request);
+});
+function navigate({ tab: to, post, action, launch } = {}) {
   if (action === 'checkUpdate') return manualUpdateCheck();
   if (launch) {
     if (!entries().some((i) => i.id === launch)) return toast('Сборка из ярлыка не найдена — возможно, её удалили', true);
@@ -1774,7 +2205,7 @@ api.on('navigate', ({ tab: to, post, action, launch } = {}) => {
   const p = post && devlog?.posts?.find((x) => x.id === post);
   if (p) openPost(p);
   else if (to === 'dev') call('devlog').then((d) => ((devlog = d), tab === 'dev' && render(), post && d.posts.find((x) => x.id === post) && openPost(d.posts.find((x) => x.id === post))), () => {});
-});
+}
 
 // Автодиагностика: что нашлось в журнале упавшей игры и что с этим делать
 function crashReport(g) {
@@ -1791,9 +2222,11 @@ function crashReport(g) {
 
 api.on('log', ({ id, text }) => {
   const lines = (logs[id] ??= []);
-  const fresh = text.split(/\r?\n/).filter(Boolean);
+  const limit = S?.config.logLines ?? 5000;
+  const incoming = text.split(/\r?\n/).filter(Boolean);
+  const fresh = S?.config.stopFullLog ? incoming.slice(0, Math.max(0, limit - lines.length)) : incoming;
   lines.push(...fresh);
-  if (lines.length > 5000) lines.splice(0, lines.length - 5000);
+  if (lines.length > limit) lines.splice(0, lines.length - limit);
   const pre = $('#console');
   if (pre?.dataset.id !== id) return;
   // Дописываем новые строки, а не перерисовываем всё: так не сбрасывается выделение текста
@@ -1832,13 +2265,41 @@ $('#sort').addEventListener('click', () => {
 $('#add').addEventListener('click', newInstance);
 dlg.addEventListener('click', (e) => e.target === dlg && dlg.close()); // клик по затемнению закрывает
 dlg.addEventListener('close', () => dlg.classList.remove('wide'));
+appearanceSetup.addEventListener('cancel', (e) => e.preventDefault());
 
 document.addEventListener('click', () => menuOpen && ((menuOpen = false), renderTop()));
 document.addEventListener('keydown', (e) => e.key === 'Escape' && menuOpen && ((menuOpen = false), renderTop()));
 
-refresh().then(loadRemote);
-// Обновление лаунчера: при старте и каждые 30 минут — лаунчер часто держат открытым сутками
 const checkLauncherUpdate = () => call('checkUpdate').then((u) => ((update = u ?? null), renderTop(), u));
-checkLauncherUpdate().catch(() => {});
-setInterval(() => checkLauncherUpdate().catch(() => {}), 30 * 60_000);
-setInterval(loadRemote, 60_000);
+let updateCheckedAt = 0;
+function scheduledUpdateCheck() {
+  if (S?.platform !== 'win32' || !S.config.launcherChecks || Date.now() - updateCheckedAt < S.config.launcherUpdateMinutes * 60_000) return;
+  updateCheckedAt = Date.now();
+  checkLauncherUpdate().catch(() => {});
+}
+function startLauncher() {
+  if (pendingNavigation) {
+    navigate(pendingNavigation);
+    pendingNavigation = null;
+  }
+  scheduledUpdateCheck();
+  loadRemote();
+  setInterval(scheduledUpdateCheck, 60_000);
+  setInterval(loadRemote, 60_000);
+}
+async function bootLauncher() {
+  try {
+    await refresh();
+    if (!S.config.setupComplete) return firstRun();
+    document.body.classList.remove('booting');
+    startLauncher();
+  } catch (error) {
+    dialog('Не удалось открыть лаунчер', h('p.muted', {}, error.message), [
+      h('button.btn.primary', { onclick: () => { dlg.close(); bootLauncher(); } }, 'Попробовать снова'),
+    ]);
+  }
+}
+dlg.addEventListener('cancel', (event) => {
+  if (document.body.classList.contains('booting')) event.preventDefault();
+});
+bootLauncher();

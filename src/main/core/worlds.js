@@ -42,7 +42,8 @@ export async function listWorlds(gameDir) {
 }
 
 export function worldDir(gameDir, folder) {
-  if (typeof folder !== 'string' || !folder || path.basename(folder) !== folder) throw new Error('Некорректная папка мира');
+  if (typeof folder !== 'string' || !folder || folder === '.' || folder === '..' || path.basename(folder) !== folder ||
+      (process.platform === 'win32' && /[:]|[. ]$/.test(folder))) throw new Error('Некорректная папка мира');
   return path.join(gameDir, 'saves', folder);
 }
 

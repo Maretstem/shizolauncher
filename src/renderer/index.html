@@ -6,13 +6,13 @@
     <title>ShizoLauncher</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body>
+  <body class="booting">
     <div class="sky" id="sky"><video class="bgimg" id="bgvideo" muted loop playsinline hidden></video><div class="bgimg" id="bgimg"></div><div class="sun"></div></div>
     <div class="drag titlebar"><img class="tb-icon" src="assets/icon.png" alt="" /><span>ShizoLauncher</span></div>
 
     <aside class="side glass">
       <div class="side-head">
-        <span>Сборки</span>
+        <span id="side-label">Сборки</span>
         <span class="inline"><button class="ghost-btn" id="sort" aria-label="Сортировка сборок"></button><button class="ghost-btn" id="add" title="Новый экземпляр" aria-label="Новый экземпляр"></button></span>
       </div>
       <div id="inst-list" class="inst-list"></div>
@@ -28,8 +28,10 @@
     </div>
 
     <dialog id="dlg" class="glass"></dialog>
+    <dialog id="appearance-setup" class="glass" aria-labelledby="appearance-setup-title"></dialog>
     <div id="toast" role="status" aria-live="polite"></div>
     <script src="skin3d.js"></script>
+    <script src="i18n.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

@@ -1,10 +1,10 @@
-// Аккаунты: оффлайн, Ely.by (Yggdrasil + authlib-injector), Microsoft (device code flow).
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+// Аккаунты: оффлайн, Ely.by (Yggdrasil + authlib-injector).
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { downloadAll, fetchJson, postJson, rawFetch } from './net.js';
 
 const ELY = 'https://authserver.ely.by/auth';
-const MS = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
+const noCredentialRedirect = { redirect: 'error' };
 
 // ---- Оффлайн ----
 // UUID как у ванильного сервера в offline-mode: UUID v3 от "OfflinePlayer:<ник>"
@@ -31,7 +31,7 @@ function elyError(e) {
 export async function elyLogin(login, password, totp) {
   const clientToken = randomUUID();
   const body = { username: login, password: totp ? `${password}:${totp}` : password, clientToken, requestUser: true };
-  const r = await postJson(`${ELY}/authenticate`, body).catch((e) => {
+  const r = await postJson(`${ELY}/authenticate`, body, noCredentialRedirect).catch((e) => {
     throw elyError(e);
   });
   const p = r.selectedProfile;
@@ -39,9 +39,9 @@ export async function elyLogin(login, password, totp) {
 }
 
 async function elyFresh(acc) {
-  const ok = await postJson(`${ELY}/validate`, { accessToken: acc.accessToken }).then(() => true, () => false);
+  const ok = await postJson(`${ELY}/validate`, { accessToken: acc.accessToken }, noCredentialRedirect).then(() => true, () => false);
   if (ok) return acc;
-  const r = await postJson(`${ELY}/refresh`, { accessToken: acc.accessToken, clientToken: acc.clientToken }).catch(() => {
+  const r = await postJson(`${ELY}/refresh`, { accessToken: acc.accessToken, clientToken: acc.clientToken }, noCredentialRedirect).catch(() => {
     throw new Error('Сессия Ely.by истекла — войди в аккаунт заново');
   });
   return { ...acc, accessToken: r.accessToken, name: r.selectedProfile?.name ?? acc.name };
@@ -56,24 +56,31 @@ export async function ensureAuthlibInjector(root) {
 }
 
 // ---- Свой сервер авторизации (стандарт authlib-injector: LittleSkin, Blessing Skin, Drasl и т. п.) ----
+function authUrl(input, base) {
+  const url = new URL(input, base);
+  const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+  if ((!localHttp && url.protocol !== 'https:') || url.username || url.password) {
+    throw new Error('Адрес должен начинаться с https:// и не содержать логин или пароль');
+  }
+  return url;
+}
+
 // Игрок вводит адрес сайта; настоящий адрес API сервер сообщает заголовком X-Authlib-Injector-API-Location.
 export async function resolveAuthServer(input) {
   const typed = String(input ?? '').trim();
   if (!typed) throw new Error('Укажи адрес сервера авторизации');
-  let url;
-  try {
-    url = new URL(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
-  } catch {
-    throw new Error('Это не похоже на адрес сайта');
-  }
-  // Пароль уходит на этот адрес — без шифрования его отправлять нельзя (кроме сервера на этом же компьютере)
-  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('Адрес должен начинаться с https://');
+  const url = authUrl(/^https?:\/\//i.test(typed) ? typed : `https://${typed}`);
   const res = await rawFetch(url.href).catch(() => {
     throw new Error(`Сервер ${url.host} не отвечает`);
   });
   const hint = res.headers.get('x-authlib-injector-api-location');
-  const api = (hint ? new URL(hint, res.url).href : res.url).replace(/\/+$/, '');
-  const meta = await fetchJson(api).catch(() => null);
+  const finalUrl = authUrl(res.url);
+  const apiUrl = hint ? authUrl(hint, finalUrl) : finalUrl;
+  if (url.protocol === 'https:' && apiUrl.protocol !== 'https:') throw new Error('Сервер авторизации должен использовать https://');
+  apiUrl.search = '';
+  apiUrl.hash = '';
+  const api = apiUrl.href.replace(/\/+$/, '');
+  const meta = await fetchJson(api, noCredentialRedirect).catch(() => null);
   if (!meta || typeof meta !== 'object' || (!meta.meta && !meta.skinDomains && !meta.signaturePublickey)) throw new Error('По этому адресу нет сервера авторизации authlib-injector');
   return { api, name: String(meta.meta?.serverName ?? new URL(api).host).slice(0, 40) };
 }
@@ -83,7 +90,7 @@ const customError = (e) => new Error(e.body?.error === 'ForbiddenOperationExcept
 export async function customLogin(server, login, password) {
   const { api, name } = await resolveAuthServer(server);
   const clientToken = randomUUID();
-  const r = await postJson(`${api}/authserver/authenticate`, { username: login, password, clientToken, requestUser: true, agent: { name: 'Minecraft', version: 1 } }).catch((e) => {
+  const r = await postJson(`${api}/authserver/authenticate`, { username: login, password, clientToken, requestUser: true, agent: { name: 'Minecraft', version: 1 } }, noCredentialRedirect).catch((e) => {
     throw customError(e);
   });
   const p = r.selectedProfile ?? r.availableProfiles?.[0];
@@ -92,9 +99,10 @@ export async function customLogin(server, login, password) {
 }
 
 async function customFresh(acc) {
-  const ok = await postJson(`${acc.server}/authserver/validate`, { accessToken: acc.accessToken, clientToken: acc.clientToken }).then(() => true, () => false);
+  const api = authUrl(acc.server).href.replace(/\/+$/, '');
+  const ok = await postJson(`${api}/authserver/validate`, { accessToken: acc.accessToken, clientToken: acc.clientToken }, noCredentialRedirect).then(() => true, () => false);
   if (ok) return acc;
-  const r = await postJson(`${acc.server}/authserver/refresh`, { accessToken: acc.accessToken, clientToken: acc.clientToken }).catch(() => {
+  const r = await postJson(`${api}/authserver/refresh`, { accessToken: acc.accessToken, clientToken: acc.clientToken }, noCredentialRedirect).catch(() => {
     throw new Error(`Сессия на «${acc.serverName}» истекла — войди в аккаунт заново`);
   });
   return { ...acc, accessToken: r.accessToken, name: r.selectedProfile?.name ?? acc.name };
@@ -116,115 +124,9 @@ export async function authAgent(root, account) {
   }
 }
 
-// ---- Microsoft ----
-const form = (url, params) =>
-  fetchJson(url, { method: 'POST', body: new URLSearchParams(params), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
-
-// Ошибки Microsoft по коду AADSTS -> что сделать владельцу лаунчера
-const AAD = {
-  AADSTS700016: 'Приложение с таким Azure Client ID не найдено — проверь, что ID скопирован целиком',
-  AADSTS700038: 'Это не Azure Client ID — скопируй «Application (client) ID» со страницы приложения в Azure',
-  AADSTS7000218: 'В приложении Azure не включены публичные клиенты: Authentication → «Allow public client flows» → Yes',
-  AADSTS50020: 'Приложение Azure создано не для личных аккаунтов: нужен тип «Personal Microsoft accounts only»',
-  AADSTS9002331: 'Приложение Azure создано не для личных аккаунтов: нужен тип «Personal Microsoft accounts only»',
-  AADSTS70000: 'Вход отменён или не разрешён — попробуй ещё раз',
-};
-export function msError(e) {
-  const text = e.body?.error_description ?? e.message;
-  const code = Object.keys(AAD).find((c) => text.includes(c));
-  return new Error(code ? AAD[code] : `Microsoft: ${text.split(' Trace ID')[0]}`);
-}
-
-// Вход в окне Microsoft: обычная страница входа, после неё Microsoft перенаправляет на REDIRECT с одноразовым кодом.
-// PKCE (verifier/challenge) и state защищают код от перехвата и подмены.
-export const MS_REDIRECT = 'https://login.microsoftonline.com/common/oauth2/nativeclient';
-
-export function msAuthRequest(clientId) {
-  if (!clientId) throw Object.assign(new Error('Вход через Microsoft ещё не подключён в этом лаунчере. Пока войди через Ely.by или офлайн.'), { code: 'NO_CLIENT_ID' });
-  const verifier = randomBytes(32).toString('base64url');
-  const state = randomBytes(16).toString('hex');
-  const params = new URLSearchParams({
-    client_id: clientId,
-    response_type: 'code',
-    redirect_uri: MS_REDIRECT,
-    scope: 'XboxLive.signin offline_access',
-    code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-    code_challenge_method: 'S256',
-    state,
-    prompt: 'select_account',
-  });
-  return { url: `${MS}/authorize?${params}`, verifier, state };
-}
-
-// Адрес, куда ушло окно входа -> код (вход завершён), null (ещё идёт) или ошибка
-export function msRedirectCode(url, state) {
-  if (!url.startsWith(MS_REDIRECT)) return null;
-  const q = new URL(url).searchParams;
-  if (q.get('error')) throw q.get('error') === 'access_denied' ? new Error('Отменено') : msError({ body: { error_description: q.get('error_description') ?? q.get('error') } });
-  if (q.get('state') !== state) throw new Error('Ответ Microsoft не прошёл проверку — попробуй войти ещё раз');
-  return q.get('code');
-}
-
-export async function msFinishLogin(clientId, code, verifier) {
-  const token = await form(`${MS}/token`, { client_id: clientId, grant_type: 'authorization_code', code, redirect_uri: MS_REDIRECT, code_verifier: verifier }).catch((e) => {
-    throw msError(e);
-  });
-  return msToMinecraft(token);
-}
-
-const XERR = {
-  2148916233: 'У этого аккаунта Microsoft нет профиля Xbox — создай его на xbox.com',
-  2148916235: 'Xbox Live недоступен в твоей стране',
-  2148916238: 'Детский аккаунт: его нужно добавить в семейную группу Microsoft',
-};
-
-async function msToMinecraft(token) {
-  const xbl = await postJson('https://user.auth.xboxlive.com/user/authenticate', {
-    Properties: { AuthMethod: 'RPS', SiteName: 'user.auth.xboxlive.com', RpsTicket: `d=${token.access_token}` },
-    RelyingParty: 'http://auth.xboxlive.com',
-    TokenType: 'JWT',
-  });
-  const xsts = await postJson('https://xsts.auth.xboxlive.com/xsts/authorize', {
-    Properties: { SandboxId: 'RETAIL', UserTokens: [xbl.Token] },
-    RelyingParty: 'rp://api.minecraftservices.com/',
-    TokenType: 'JWT',
-  }).catch((e) => {
-    throw new Error(XERR[e.body?.XErr] ?? `Xbox Live: ${e.message}`);
-  });
-  const mc = await postJson('https://api.minecraftservices.com/authentication/login_with_xbox', {
-    identityToken: `XBL3.0 x=${xbl.DisplayClaims.xui[0].uhs};${xsts.Token}`,
-  }).catch((e) => {
-    // 403 здесь = приложение Azure ещё не одобрено Mojang
-    throw new Error(e.status === 403 ? 'Minecraft API отклонил приложение: Azure Client ID должен быть одобрен Mojang (aka.ms/mce-reviewappid)' : e.message);
-  });
-  const profile = await fetchJson('https://api.minecraftservices.com/minecraft/profile', {
-    headers: { Authorization: `Bearer ${mc.access_token}` },
-  }).catch((e) => {
-    throw new Error(e.status === 404 ? 'На этом аккаунте Microsoft не куплен Minecraft: Java Edition' : e.message);
-  });
-  return {
-    id: `microsoft:${profile.id}`,
-    type: 'microsoft',
-    name: profile.name,
-    uuid: profile.id,
-    accessToken: mc.access_token,
-    refreshToken: token.refresh_token,
-    expiresAt: Date.now() + mc.expires_in * 1000,
-  };
-}
-
-async function msFresh(acc, clientId) {
-  if (acc.expiresAt - Date.now() > 300_000) return acc;
-  const token = await form(`${MS}/token`, { grant_type: 'refresh_token', client_id: clientId, refresh_token: acc.refreshToken }).catch(() => {
-    throw new Error('Сессия Microsoft истекла — войди в аккаунт заново');
-  });
-  return msToMinecraft(token);
-}
-
 // Перед запуском: проверить/обновить токен. Оффлайн-аккаунту ничего не нужно.
-export function freshAccount(acc, { azureClientId } = {}) {
+export function freshAccount(acc) {
   if (acc.type === 'ely') return elyFresh(acc);
-  if (acc.type === 'microsoft') return msFresh(acc, azureClientId);
   if (acc.type === 'custom') return customFresh(acc);
   return acc;
 }

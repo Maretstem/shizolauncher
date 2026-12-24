@@ -27,7 +27,11 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm test
+      - run: cargo test --locked --manifest-path rust-core/Cargo.toml
+      - run: npm run build:rust
+      - run: |
+          $env:SHIZO_TEST_RUST = (Resolve-Path rust-core/target/release/shizo-core.exe).Path
+          npm test
 
       - name: Тег совпадает с версией в package.json
         if: env.RELEASE == 'true'
@@ -54,7 +58,7 @@ jobs:
           # checkout подменяет тег облегчённым — без этого описанием релиза станет текст коммита, а не тега
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release/*.exe release/latest.yml --clobber
+            echo "Release $GITHUB_REF_NAME already exists. Preserving its verified assets and metadata."
           else
             gh release create "$GITHUB_REF_NAME" release/*.exe release/latest.yml --title "ShizoLauncher ${GITHUB_REF_NAME#v}" --notes-from-tag
           fi

@@ -1,18 +1,20 @@
 {
   "name": "shizolauncher",
   "productName": "ShizoLauncher",
-  "version": "1.9.4",
+  "version": "1.10.0",
   "description": "Лаунчер Minecraft-сервера SHIZOSTAN",
   "author": "SHIZOSTAN",
   "license": "MIT",
   "type": "module",
   "main": "src/main/main.js",
   "scripts": {
+    "build:rust": "node tools/build-rust.mjs",
     "start": "electron .",
     "test": "node --test",
     "shot": "electron tools/shot.mjs",
     "pack": "node tools/make-pack.mjs",
-    "dist": "electron-builder --win nsis --publish never",
+    "dist": "npm run build:rust && electron-builder --win nsis --publish never",
+    "dist:linux": "npm run build:rust && electron-builder --linux deb tar.gz --x64 --publish never",
     "smoke": "node --use-env-proxy tools/smoke.mjs"
   },
   "build": {
@@ -24,7 +26,26 @@
       "package.json"
     ],
     "win": {
-      "icon": "build/icon.png"
+      "icon": "build/icon.png",
+      "extraResources": [
+        { "from": "rust-core/target/release/shizo-core.exe", "to": "shizo-core.exe" },
+        { "from": "tools/multi-relay.mjs", "to": "multi-relay.mjs" },
+        { "from": "docs/SHIZOMULTI.md", "to": "SHIZOMULTI.md" }
+      ]
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Game",
+      "maintainer": "SHIZOSTAN <maintainer@localhost>",
+      "artifactName": "ShizoLauncher-${version}-linux-${arch}.${ext}",
+      "extraResources": [
+        { "from": "rust-core/target/release/shizo-core", "to": "shizo-core" },
+        { "from": "tools/multi-relay.mjs", "to": "multi-relay.mjs" },
+        { "from": "docs/SHIZOMULTI.md", "to": "SHIZOMULTI.md" }
+      ]
+    },
+    "deb": {
+      "depends": ["libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6", "xdg-utils", "libatspi2.0-0", "libuuid1", "libsecret-1-0", "libasound2", "libgbm1", "libarchive-tools"]
     },
     "nsis": {
       "oneClick": false,
